@@ -5,17 +5,17 @@ Subject: [PATCH] ddv: safe SDM660 OSM DCVS vote cpufreq for Kryo 260 Gold
 
 Avoid XPU-protected OSM config/LUT registers (+0x1004/+0x1154) that cause
 an early EL1 abort on TZ-initialized SDM660 devices. Use the sdm660.dtsi
-perfcl OPP table and vote solely via DCVS_PERF_STATE_DESIRED_REG (0x179c3f10),
+perfcl OPP table and vote solely via DCVS_PERF_STATE_DESIRED_REG (0x179c1f10),
 defaulting to mode=0 at boot unless enabled via sweetcpufreq=1 or sysctl.
 ---
- bsd/dev/sweet_cpufreq.c | 162 +++++++++++++++++++++++++++++++---------
- 1 file changed, 128 insertions(+), 34 deletions(-)
+ bsd/dev/sweet_cpufreq.c | 164 +++++++++++++++++++++++++++++++---------
+ 1 file changed, 130 insertions(+), 34 deletions(-)
 
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 index 94c7552..5b92d14 100644
 --- a/bsd/dev/sweet_cpufreq.c
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -1,54 +1,148 @@
+@@ -1,54 +1,150 @@
  /*
 - * topaz: run the Gold cluster at its top frequency. SM6225 cpufreq-hw
 - * (qcom,cpufreq-hw, freq-domain1 at 0xf523000; msm-4.19 qcom-cpufreq-hw.c
@@ -23,11 +23,11 @@ index 94c7552..5b92d14 100644
 - * Nothing scales it down again: there is no XNU cpufreq driver yet.
 + * ddv (SDM660): Gold cluster (perfcl) CPU frequency scaling via Qualcomm
 + * Operating State Manager HLOS vote register (DCVS_PERF_STATE_DESIRED_REG
-+ * at 0x179c3f10 = 0x179c0000 + 0x2000 + 0x1f10).
++ * at 0x179c1f10 = 0x179c0000 base + 0x1f10 offset).
 + *
 + * Config/LUT pages (+0x1004..+0x1eff) are TZ XPU-protected on production
 + * SDM660 firmware, so we use the sdm660.dtsi perfcl-speedbin1 OPP list and
-+ * touch only the 0x179c3000 page when mode != 0.
++ * touch only the 0x179c1000 page when mode != 0.
 + *
 + * Boot-arg sweetcpufreq or sysctl hw.sweet_cpufreq_mode:
 + *   0 = untouched (default at boot so USB shell always comes up)
@@ -54,7 +54,8 @@ index 94c7552..5b92d14 100644
 -#define CPUFREQ_LUT_ROW         0x20u
 -#define CPUFREQ_PERF_STATE      0x920u
 -#define CPUFREQ_LUT_MAX         12
-+#define SDM660_OSM_DCVS_PAGE_PA 0x179c3000u
++/* SDM660 OSM base is 0x179c0000. DCVS_PERF_STATE_DESIRED_REG is at 0x1F10 */
++#define SDM660_OSM_DCVS_PAGE_PA 0x179c1000u
 +#define OSM_PERF_DESIRED_OFF    0x0f10u
 +
 +static const uint32_t osm_perfcl_mhz[] = {
@@ -89,7 +90,7 @@ index 94c7552..5b92d14 100644
 +		}
 +		uint32_t prev = *(volatile uint32_t *)(osm_dcvs_page + OSM_PERF_DESIRED_OFF);
 +		__asm__ volatile("dmb oshld" ::: "memory");
-+		printf("SWEET CPUFREQ: 0x179c3f10 initial desired=%u\n", prev);
++		printf("SWEET CPUFREQ: 0x179c1f10 initial desired=%u\n", prev);
 +	}
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	*(volatile uint32_t *)(osm_dcvs_page + OSM_PERF_DESIRED_OFF) = idx;
@@ -135,7 +136,8 @@ index 94c7552..5b92d14 100644
 +			}
 +			continue;
 +		}
-+		uint32_t runnable = sched_run_buckets[0];
++		/* FIX: Use TH_BUCKET_RUN, not index 0 (which is TH_BUCKET_FIXPRI) */
++		uint32_t runnable = sched_run_buckets[TH_BUCKET_RUN];
 +		if (runnable >= 2u) {
 +			hold = 6u;
 +			if (osm_cur_idx != max_idx) {
