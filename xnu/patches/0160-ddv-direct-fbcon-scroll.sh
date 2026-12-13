@@ -4,8 +4,12 @@ set -e
 python3 - << 'PY'
 from pathlib import Path
 
-root = Path("xnu") if Path("xnu/iokit/Kernel/arm/SweetFramebuffer.cpp").exists() else Path(".")
-fb = root / "iokit/Kernel/arm/SweetFramebuffer.cpp"
+matches = list(Path(".").rglob("iokit/Kernel/arm/SweetFramebuffer.cpp"))
+assert matches, "Could not locate iokit/Kernel/arm/SweetFramebuffer.cpp under current directory"
+fb = matches[0]
+root = fb.parents[3]
+print(f"Patching XNU tree at: {root.resolve()}")
+
 s = fb.read_text()
 
 replacements = [
