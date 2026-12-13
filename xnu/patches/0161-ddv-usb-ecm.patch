@@ -1,18 +1,26 @@
 --- a/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 14:58:31.000000000 +0100
-+++ b/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 16:26:34.557427079 +0100
-@@ -767,6 +767,10 @@
++++ b/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 16:45:37.307417866 +0100
+@@ -84,6 +84,10 @@
+ 
+ #if CONFIG_KDP_INTERACTIVE_DEBUGGING
+ /*
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" void sweet_usb_probe(void);
++#endif
++
+  * Touched by IOFindBSDRoot() if a RAMDisk is used for the root device.
+  */
+ extern uint64_t kdp_core_ramdisk_addr;
+@@ -767,6 +771,7 @@
  	}
  
  #if defined(ARM64_BOARD_CONFIG_SWEET)
-+	{
-+		extern "C" void sweet_usb_probe(void);
-+		sweet_usb_probe();
-+	}
++	sweet_usb_probe();
  //
  //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
  //
 --- a/bsd/dev/sweet_ufs.c	2026-12-13 14:58:34.000000000 +0100
-+++ b/bsd/dev/sweet_ufs.c	2026-12-13 16:26:34.558385168 +0100
++++ b/bsd/dev/sweet_ufs.c	2026-12-13 16:45:37.308393689 +0100
 @@ -823,10 +823,9 @@
  	(void)PE_parse_boot_argn("sweethw", &hw, sizeof(hw));
  	sweet_touch_init();
@@ -28,7 +36,7 @@
  	return 0;
  }
 --- a/bsd/dev/sweet_usb.c	2026-12-13 14:58:33.000000000 +0100
-+++ b/bsd/dev/sweet_usb.c	2026-12-13 16:26:34.558689546 +0100
++++ b/bsd/dev/sweet_usb.c	2026-12-13 16:45:37.308673604 +0100
 @@ -40,7 +40,7 @@
  extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
  
