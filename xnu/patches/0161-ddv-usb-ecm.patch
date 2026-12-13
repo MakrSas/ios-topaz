@@ -1,16 +1,16 @@
 --- a/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 14:58:31.000000000 +0100
-+++ b/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 16:45:37.307417866 +0100
-@@ -84,6 +84,10 @@
++++ b/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 17:04:17.583183981 +0100
+@@ -82,6 +82,10 @@
  
- #if CONFIG_KDP_INTERACTIVE_DEBUGGING
- /*
+ #define SYSTEM_NVRAM_PREFIX     "40A0DDD2-77F8-4392-B4A3-1E7304206516:"
+ 
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +extern "C" void sweet_usb_probe(void);
 +#endif
 +
+ #if CONFIG_KDP_INTERACTIVE_DEBUGGING
+ /*
   * Touched by IOFindBSDRoot() if a RAMDisk is used for the root device.
-  */
- extern uint64_t kdp_core_ramdisk_addr;
 @@ -767,6 +771,7 @@
  	}
  
@@ -20,7 +20,7 @@
  //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
  //
 --- a/bsd/dev/sweet_ufs.c	2026-12-13 14:58:34.000000000 +0100
-+++ b/bsd/dev/sweet_ufs.c	2026-12-13 16:45:37.308393689 +0100
++++ b/bsd/dev/sweet_ufs.c	2026-12-13 17:04:17.584575736 +0100
 @@ -823,10 +823,9 @@
  	(void)PE_parse_boot_argn("sweethw", &hw, sizeof(hw));
  	sweet_touch_init();
@@ -36,7 +36,7 @@
  	return 0;
  }
 --- a/bsd/dev/sweet_usb.c	2026-12-13 14:58:33.000000000 +0100
-+++ b/bsd/dev/sweet_usb.c	2026-12-13 16:45:37.308673604 +0100
++++ b/bsd/dev/sweet_usb.c	2026-12-13 17:04:17.584966689 +0100
 @@ -40,7 +40,7 @@
  extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
  
@@ -74,20 +74,24 @@
  
  static uint32_t
  usb_rd(vm_offset_t base, uint32_t off)
-@@ -73,7 +72,12 @@
+@@ -73,10 +72,16 @@
  void
  sweet_usb_probe(void)
  {
 +	static bool probed = false;
  	int enabled = 1;
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
+ 
 +	if (probed) {
 +		return;
 +	}
 +	probed = true;
- 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
- 	bool clocks_on = true;
- 
-@@ -127,8 +131,8 @@
++
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+@@ -127,8 +132,8 @@
  	/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
  	 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
  	 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
@@ -98,7 +102,7 @@
  }
  
  /*
-@@ -164,7 +168,7 @@
+@@ -164,7 +169,7 @@
   * session; Linux dwc3-qcom forces that in software when the charger
   * reports a cable (dwc3_qcom_vbus_override_enable).
   */
