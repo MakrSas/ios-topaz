@@ -1,5 +1,18 @@
+--- a/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 14:58:31.000000000 +0100
++++ b/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 16:26:34.557427079 +0100
+@@ -767,6 +767,10 @@
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		extern "C" void sweet_usb_probe(void);
++		sweet_usb_probe();
++	}
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
+ //
 --- a/bsd/dev/sweet_ufs.c	2026-12-13 14:58:34.000000000 +0100
-+++ b/bsd/dev/sweet_ufs.c	2026-12-13 16:06:25.366946922 +0100
++++ b/bsd/dev/sweet_ufs.c	2026-12-13 16:26:34.558385168 +0100
 @@ -823,10 +823,9 @@
  	(void)PE_parse_boot_argn("sweethw", &hw, sizeof(hw));
  	sweet_touch_init();
@@ -15,7 +28,7 @@
  	return 0;
  }
 --- a/bsd/dev/sweet_usb.c	2026-12-13 14:58:33.000000000 +0100
-+++ b/bsd/dev/sweet_usb.c	2026-12-13 16:06:25.367266872 +0100
++++ b/bsd/dev/sweet_usb.c	2026-12-13 16:26:34.558689546 +0100
 @@ -40,7 +40,7 @@
  extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
  
@@ -53,7 +66,20 @@
  
  static uint32_t
  usb_rd(vm_offset_t base, uint32_t off)
-@@ -127,8 +126,8 @@
+@@ -73,7 +72,12 @@
+ void
+ sweet_usb_probe(void)
+ {
++	static bool probed = false;
+ 	int enabled = 1;
++	if (probed) {
++		return;
++	}
++	probed = true;
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
+ 
+@@ -127,8 +131,8 @@
  	/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
  	 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
  	 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
@@ -64,7 +90,7 @@
  }
  
  /*
-@@ -164,7 +163,7 @@
+@@ -164,7 +168,7 @@
   * session; Linux dwc3-qcom forces that in software when the charger
   * reports a cable (dwc3_qcom_vbus_override_enable).
   */
