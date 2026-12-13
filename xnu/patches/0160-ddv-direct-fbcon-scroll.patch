@@ -34,30 +34,3 @@ index 6f29fba..4f5ab23 100644
  		if (fFlip[0] == NULL || fFlip[1] == NULL || fFadeOrig == NULL) {
  			OSSafeReleaseNULL(fFlip[0]);
  			OSSafeReleaseNULL(fFlip[1]);
-diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
-index 6663b7b..e423a94 100644
---- a/pexpert/arm/pe_serial.c
-+++ b/pexpert/arm/pe_serial.c
-@@ -737,10 +737,20 @@ fbcon_clear_row(uint32_t row)
- static void
- fbcon_newline(void)
- {
-+	uint32_t row_px = 16 * FBCON_SCALE;
- 	fbcon_col = 0;
--	fbcon_row = (fbcon_row + 1) % fbcon_rows;
-+	if (fbcon_row + 1 < fbcon_rows) {
-+		fbcon_row++;
-+	} else {
-+		for (uint32_t y = 0; y < (fbcon_rows - 1) * row_px; y++) {
-+			volatile uint64_t *dst = (volatile uint64_t *)(fbcon_base + y * (fbcon_stride / 4));
-+			volatile uint64_t *src = (volatile uint64_t *)(fbcon_base + (y + row_px) * (fbcon_stride / 4));
-+			for (uint32_t x = 0; x < fbcon_width / 2; x++) {
-+				dst[x] = src[x];
-+			}
-+		}
-+	}
- 	fbcon_clear_row(fbcon_row);
--	fbcon_clear_row((fbcon_row + 1) % fbcon_rows);
- }
- 
- static void
