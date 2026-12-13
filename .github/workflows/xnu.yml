@@ -93,9 +93,18 @@ jobs:
           xcodebuild -version
           xcrun --find iig
           mkdir -p "$CCACHE_WRAP"
+          CCACHE_URL=$(curl -fsSL https://api.github.com/repos/ccache/ccache/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith("-darwin.tar.gz")) | .browser_download_url' | head -n 1)
+          [ -n "$CCACHE_URL" ] || CCACHE_URL="https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-darwin.tar.gz"
+          curl -fsSL "$CCACHE_URL" -o /tmp/ccache.tar.gz
+          tar -xzf /tmp/ccache.tar.gz -C /tmp
+          cp /tmp/ccache-*-darwin/ccache "$CCACHE_WRAP/ccache"
+          chmod +x "$CCACHE_WRAP/ccache"
+          echo "$CCACHE_WRAP" >> "$GITHUB_PATH"
+          "$CCACHE_WRAP/ccache" --version
           for t in clang clang++; do
             REAL_BIN="$(xcrun -find $t)"
-            printf '#!/bin/sh\nif command -v ccache >/dev/null 2>&1; then exec ccache %s "$@"; else exec %s "$@"; fi\n' "$REAL_BIN" "$REAL_BIN" > "$CCACHE_WRAP/$t"
+            printf '#!/bin/sh\nexec "%s/ccache" "%s" "$@"\n' "$CCACHE_WRAP" "$REAL_BIN" > "$CCACHE_WRAP/$t"
             chmod +x "$CCACHE_WRAP/$t"
           done
           cat "$CCACHE_WRAP/clang"
@@ -104,7 +113,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
+          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ github.run_id }}
           restore-keys: |
             ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
 
@@ -116,6 +125,21 @@ jobs:
           command -v ccache >/dev/null 2>&1 && ccache -z || true
           bash build.sh
           command -v ccache >/dev/null 2>&1 && ccache -s || true
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out
+          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          ls -la out
+          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-kernel
+          path: out/
+          if-no-files-found: warn
 
       - name: Package build tree for local compiles
         if: always()
@@ -136,31 +160,3 @@ jobs:
           name: xnu-buildtree
           path: buildtree.tgz
           retention-days: 7
-
-      - name: Inspect closed KDK support libs
-        if: always()
-        run: |
-          mkdir -p out/kdk-libs
-          for lib in /Library/Developer/KDKs/*/System/Library/KernelSupport/lib*.a; do
-            [ -f "$lib" ] || continue
-            b=$(basename "$lib" .a)
-            ar t "$lib" > "out/kdk-libs/$b.members.txt" 2>&1 || true
-            nm -m "$lib" > "out/kdk-libs/$b.nm.txt" 2>&1 || true
-            lipo -info "$lib" >> out/kdk-libs/arch.txt 2>&1 || true
-          done
-          ls -la out/kdk-libs
-
-      - name: Collect
-        if: always()
-        run: |
-          mkdir -p out
-          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
-          ls -la out
-          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: xnu-kernel
-          path: out/
-          if-no-files-found: warn
