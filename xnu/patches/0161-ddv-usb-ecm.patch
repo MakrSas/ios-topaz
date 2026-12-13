@@ -1,7 +1,6 @@
---- a/bsd/dev/sweet_ufs.c
-+++ b/bsd/dev/sweet_ufs.c
-@@ -658,11 +658,10 @@ sweet_ufs_init(void)
- 	int hw = 0;
+--- a/bsd/dev/sweet_ufs.c	2026-12-13 14:58:34.000000000 +0100
++++ b/bsd/dev/sweet_ufs.c	2026-12-13 16:06:25.366946922 +0100
+@@ -823,10 +823,9 @@
  	(void)PE_parse_boot_argn("sweethw", &hw, sizeof(hw));
  	sweet_touch_init();
  	sweet_keys_init();
@@ -15,12 +14,9 @@
  	}
  	return 0;
  }
---- a/bsd/dev/sweet_usb.c
-+++ b/bsd/dev/sweet_usb.c
-@@ -25,26 +25,25 @@
- extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
- void sweet_usb_probe(void);
- static void sweet_usb_gadget_start(vm_offset_t dwc);
+--- a/bsd/dev/sweet_usb.c	2026-12-13 14:58:33.000000000 +0100
++++ b/bsd/dev/sweet_usb.c	2026-12-13 16:06:25.367266872 +0100
+@@ -40,7 +40,7 @@
  extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
  
  #define GCC_PA                  0x00100000
@@ -29,7 +25,7 @@
  #define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: power on */
  #define CBCR_CLK_OFF            (1u << 31)
  
- static const struct {
+@@ -48,19 +48,18 @@
  	const char *name;
  	uint32_t    off;
  } usb_cbcr[] = {
@@ -38,14 +34,13 @@
 -	{ "utmi", 0x0f018 },
 -	{ "cfg-noc-axi", 0x0502c },
 -	{ "aggre-axi", 0x8201c },
--	{ "ahb2phy", 0x6a004 },
--	{ "clkref", 0x8c010 },
 +	{ "master", 0x0f008 },
 +	{ "sleep", 0x0f00c },
 +	{ "utmi", 0x0f010 },
 +	{ "cfg-noc-axi", 0x05018 },
 +	{ "aggre-axi", 0x0f03c },
-+	{ "ahb2phy", 0x01a84 },
+ 	{ "ahb2phy", 0x6a004 },
+-	{ "clkref", 0x8c010 },
  };
  
 -#define DWC3_PA                 0x0a600000
@@ -55,24 +50,21 @@
 -#define QUSB2_SIZE              0x00000400
 +#define QUSB2_PA                0x0c012000
 +#define QUSB2_SIZE              0x00000180
-@@ -126,10 +125,8 @@
- 	vm_offset_t phy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
- 	if (phy == 0) {
- 		return;
- 	}
--	/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
--	 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
--	 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
+ 
+ static uint32_t
+ usb_rd(vm_offset_t base, uint32_t off)
+@@ -127,8 +126,8 @@
+ 	/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
+ 	 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
+ 	 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
 -	printf("SWEET USB: QUSB2 PLL_STATUS 0x%08x PWR_CTRL1 0x%08x PORT_TUNE1 0x%08x TEST1 0x%08x\n",
 -	    usb_rd(phy, 0x1a0), usb_rd(phy, 0x210), usb_rd(phy, 0x240), usb_rd(phy, 0x254));
-+	/* SDM660 QUSB2 rev1 (0x180 window): init-seq registers 0x80..0x8c */
 +	printf("SWEET USB: QUSB2 R80 0x%08x R84 0x%08x R88 0x%08x R8C 0x%08x\n",
 +	    usb_rd(phy, 0x80), usb_rd(phy, 0x84), usb_rd(phy, 0x88), usb_rd(phy, 0x8c));
  }
-@@ -161,10 +158,10 @@
+ 
  /*
-  * Qualcomm wrapper registers ("QSCRATCH", core base + 0xf8800). The
-  * controller only connects (pull-up on D+) while it sees a valid VBUS
+@@ -164,7 +163,7 @@
   * session; Linux dwc3-qcom forces that in software when the charger
   * reports a cable (dwc3_qcom_vbus_override_enable).
   */
