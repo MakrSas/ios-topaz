@@ -1,0 +1,451 @@
+#include <stdint.h>
+#include <stddef.h>
+
+/* XNU arm64 BSD syscall numbers (bsd/kern/syscalls.master) */
+#define SYS_read            3
+#define SYS_write           4
+#define SYS_open            5
+#define SYS_close           6
+#define SYS_getpid          20
+#define SYS_accept          30
+#define SYS_select          93
+#define SYS_socket          97
+#define SYS_bind            104
+#define SYS_setsockopt      105
+#define SYS_listen          106
+#define SYS_sysctl          202
+#define SYS_stat64          338
+#define SYS_getdirentries64 344
+
+#define O_RDONLY            0
+#define O_RDWR              2
+
+#define AF_INET             2
+#define SOCK_STREAM         1
+#define SOL_SOCKET          0xffff
+#define SO_REUSEADDR        0x0004
+
+#define CTL_KERN            1
+#define KERN_OSTYPE         1
+#define KERN_OSRELEASE      2
+#define KERN_VERSION        4
+#define KERN_HOSTNAME       10
+
+#define CTL_HW              6
+#define HW_MACHINE          1
+#define HW_MODEL            2
+#define HW_NCPU             3
+#define HW_PAGESIZE         7
+#define HW_MEMSIZE          24
+
+struct xnu_timeval {
+	int64_t tv_sec;
+	int32_t tv_usec;
+	int32_t pad;
+};
+
+/* BSD/XNU sockaddr_in includes sin_len as byte 0 */
+struct xnu_sockaddr_in {
+	uint8_t  sin_len;
+	uint8_t  sin_family;
+	uint16_t sin_port;
+	uint32_t sin_addr;
+	uint8_t  sin_zero[8];
+};
+
+struct xnu_dirent64 {
+	uint64_t d_ino;
+	uint64_t d_seekoff;
+	uint16_t d_reclen;
+	uint16_t d_namlen;
+	uint8_t  d_type;
+	char     d_name[1024];
+};
+
+static inline long syscall6(long num, long a0, long a1, long a2, long a3, long a4, long a5)
+{
+	register long x0 __asm__("x0") = a0;
+	register long x1 __asm__("x1") = a1;
+	register long x2 __asm__("x2") = a2;
+	register long x3 __asm__("x3") = a3;
+	register long x4 __asm__("x4") = a4;
+	register long x5 __asm__("x5") = a5;
+	register long x16 __asm__("x16") = num;
+	long err = 0;
+
+	__asm__ volatile(
+		"svc #0x80\n\t"
+		"cset %1, cs\n\t"
+		: "+r"(x0), "=r"(err)
+		: "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16)
+		: "memory", "cc"
+	);
+	return err ? -x0 : x0;
+}
+
+static long sys_read(int fd, void *buf, size_t n) { return syscall6(SYS_read, fd, (long)buf, n, 0, 0, 0); }
+static long sys_write(int fd, const void *buf, size_t n) { return syscall6(SYS_write, fd, (long)buf, n, 0, 0, 0); }
+static int sys_open(const char *p, int flags, int mode) { return (int)syscall6(SYS_open, (long)p, flags, mode, 0, 0, 0); }
+static int sys_close(int fd) { return (int)syscall6(SYS_close, fd, 0, 0, 0, 0, 0); }
+static int sys_getpid(void) { return (int)syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0); }
+static int sys_socket(int dom, int type, int proto) { return (int)syscall6(SYS_socket, dom, type, proto, 0, 0, 0); }
+static int sys_setsockopt(int s, int lvl, int opt, const void *v, uint32_t len) { return (int)syscall6(SYS_setsockopt, s, lvl, opt, (long)v, len, 0); }
+static int sys_bind(int s, const void *addr, uint32_t len) { return (int)syscall6(SYS_bind, s, (long)addr, len, 0, 0, 0); }
+static int sys_listen(int s, int backlog) { return (int)syscall6(SYS_listen, s, backlog, 0, 0, 0, 0); }
+static int sys_accept(int s, void *addr, uint32_t *len) { return (int)syscall6(SYS_accept, s, (long)addr, (long)len, 0, 0, 0); }
+static int sys_select(int nd, void *in, void *ou, void *ex, struct xnu_timeval *tv) { return (int)syscall6(SYS_select, nd, (long)in, (long)ou, (long)ex, (long)tv, 0); }
+static int sys_sysctl(int *mib, uint32_t n, void *oldp, size_t *oldlen, void *newp, size_t newlen) { return (int)syscall6(SYS_sysctl, (long)mib, n, (long)oldp, (long)oldlen, (long)newp, newlen); }
+static int sys_stat64(const char *p, void *st) { return (int)syscall6(SYS_stat64, (long)p, (long)st, 0, 0, 0, 0); }
+static long sys_getdirentries64(int fd, void *buf, size_t sz, int64_t *pos) { return syscall6(SYS_getdirentries64, fd, (long)buf, sz, (long)pos, 0, 0); }
+
+void *memset(void *dst, int c, size_t n)
+{
+	uint8_t *d = (uint8_t *)dst;
+	while (n--) *d++ = (uint8_t)c;
+	return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t n)
+{
+	uint8_t *d = (uint8_t *)dst;
+	const uint8_t *s = (const uint8_t *)src;
+	while (n--) *d++ = *s++;
+	return dst;
+}
+
+static size_t slen(const char *s)
+{
+	size_t n = 0;
+	while (s[n]) n++;
+	return n;
+}
+
+static int scmp(const char *a, const char *b)
+{
+	while (*a && *a == *b) { a++; b++; }
+	return (uint8_t)*a - (uint8_t)*b;
+}
+
+static int sncmp(const char *a, const char *b, size_t n)
+{
+	while (n && *a && *a == *b) { a++; b++; n--; }
+	return n ? ((uint8_t)*a - (uint8_t)*b) : 0;
+}
+
+static void fd_puts(int fd, const char *s)
+{
+	sys_write(fd, s, slen(s));
+}
+
+static void fd_putu64(int fd, uint64_t v)
+{
+	char buf[24];
+	int i = 0;
+	if (v == 0) {
+		sys_write(fd, "0", 1);
+		return;
+	}
+	while (v > 0) {
+		buf[i++] = (char)('0' + (v % 10));
+		v /= 10;
+	}
+	while (i--) sys_write(fd, &buf[i], 1);
+}
+
+static void fd_puthex(int fd, uint64_t v, int width)
+{
+	const char hex[] = "0123456789abcdef";
+	char buf[16];
+	for (int i = width - 1; i >= 0; i--) {
+		buf[i] = hex[v & 0xf];
+		v >>= 4;
+	}
+	sys_write(fd, buf, (size_t)width);
+}
+
+static uint64_t parse_u64(const char *s)
+{
+	uint64_t v = 0;
+	int base = 10;
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		base = 16;
+		s += 2;
+	}
+	while (*s) {
+		char c = *s++;
+		uint64_t d;
+		if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+		else if (base == 16 && c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+		else if (base == 16 && c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+		else break;
+		v = v * (uint64_t)base + d;
+	}
+	return v;
+}
+
+static void sysctl_str(int a, int b, char *out, size_t outsz)
+{
+	int mib[2] = { a, b };
+	size_t len = outsz - 1;
+	memset(out, 0, outsz);
+	if (sys_sysctl(mib, 2, out, &len, NULL, 0) < 0) {
+		memcpy(out, "unknown", 8);
+	}
+}
+
+static uint64_t sysctl_u64(int a, int b)
+{
+	int mib[2] = { a, b };
+	uint64_t v64 = 0;
+	size_t len = sizeof(v64);
+	if (sys_sysctl(mib, 2, &v64, &len, NULL, 0) < 0) return 0;
+	if (len == 4) return (uint32_t)v64;
+	return v64;
+}
+
+static void print_fastfetch(int fd)
+{
+	char ostype[32], osrel[32], mach[32], model[32], kver[160];
+	sysctl_str(CTL_KERN, KERN_OSTYPE, ostype, sizeof(ostype));
+	sysctl_str(CTL_KERN, KERN_OSRELEASE, osrel, sizeof(osrel));
+	sysctl_str(CTL_HW, HW_MACHINE, mach, sizeof(mach));
+	sysctl_str(CTL_HW, HW_MODEL, model, sizeof(model));
+	sysctl_str(CTL_KERN, KERN_VERSION, kver, sizeof(kver));
+
+	/* Trim kver at first ':' for clean one-line display */
+	for (size_t i = 0; kver[i]; i++) {
+		if (kver[i] == ':' || kver[i] == '\n') { kver[i] = '\0'; break; }
+	}
+
+	uint64_t ncpu = sysctl_u64(CTL_HW, HW_NCPU);
+	uint64_t pagesz = sysctl_u64(CTL_HW, HW_PAGESIZE);
+	uint64_t mem_mb = sysctl_u64(CTL_HW, HW_MEMSIZE) / (1024ULL * 1024ULL);
+
+	fd_puts(fd, "\n");
+	fd_puts(fd, "        .:'           root@nokia72-xnu\n");
+	fd_puts(fd, "    __ :'__           ----------------\n");
+	fd_puts(fd, " .'`  `-'  ``.        OS:      "); fd_puts(fd, ostype); fd_puts(fd, " "); fd_puts(fd, osrel); fd_puts(fd, " (arm64)\n");
+	fd_puts(fd, ":          .-'        Host:    Nokia 7.2 (ddv / SDM660)\n");
+	fd_puts(fd, ":         :           Kernel:  "); fd_puts(fd, kver); fd_puts(fd, "\n");
+	fd_puts(fd, " :         `-;        Model:   "); fd_puts(fd, mach); fd_puts(fd, " / "); fd_puts(fd, model); fd_puts(fd, "\n");
+	fd_puts(fd, "  `.__.-.__.'         CPU:     Kryo 260 Gold ("); fd_putu64(fd, ncpu); fd_puts(fd, " cores)\n");
+	fd_puts(fd, "                      Memory:  "); fd_putu64(fd, mem_mb); fd_puts(fd, " MiB (page "); fd_putu64(fd, pagesz); fd_puts(fd, "B)\n");
+	fd_puts(fd, "                      Display: 1080x2340 AppleCLCD fbcon\n");
+	fd_puts(fd, "                      Network: ue0 192.168.7.2 (CDC-ECM)\n");
+	fd_puts(fd, "                      Shell:   sweet-sh PID "); fd_putu64(fd, (uint64_t)sys_getpid()); fd_puts(fd, " (:2323)\n\n");
+}
+
+static void cmd_ls(int cfd, const char *path)
+{
+	int dfd = sys_open(path, O_RDONLY, 0);
+	if (dfd < 0) {
+		fd_puts(cfd, "ls: open failed (err="); fd_putu64(cfd, (uint64_t)(-dfd)); fd_puts(cfd, ")\n");
+		return;
+	}
+	uint8_t buf[2048];
+	int64_t pos = 0;
+	for (;;) {
+		long n = sys_getdirentries64(dfd, buf, sizeof(buf), &pos);
+		if (n <= 0) break;
+		size_t off = 0;
+		while (off + 21 <= (size_t)n) {
+			struct xnu_dirent64 *de = (struct xnu_dirent64 *)(buf + off);
+			if (de->d_reclen == 0) break;
+			fd_puts(cfd, "  ");
+			fd_puts(cfd, de->d_name);
+			if (de->d_type == 4) fd_puts(cfd, "/");
+			fd_puts(cfd, "\n");
+			off += de->d_reclen;
+		}
+	}
+	sys_close(dfd);
+}
+
+static void cmd_cat(int cfd, const char *path)
+{
+	int fd = sys_open(path, O_RDONLY, 0);
+	if (fd < 0) {
+		fd_puts(cfd, "cat: open failed (err="); fd_putu64(cfd, (uint64_t)(-fd)); fd_puts(cfd, ")\n");
+		return;
+	}
+	char buf[512];
+	for (int iter = 0; iter < 32; iter++) {
+		long n = sys_read(fd, buf, sizeof(buf));
+		if (n <= 0) break;
+		sys_write(cfd, buf, (size_t)n);
+	}
+	fd_puts(cfd, "\n");
+	sys_close(fd);
+}
+
+static void cmd_stat(int cfd, const char *path)
+{
+	uint8_t st[256];
+	memset(st, 0, sizeof(st));
+	int rc = sys_stat64(path, st);
+	if (rc < 0) {
+		fd_puts(cfd, "stat: failed (err="); fd_putu64(cfd, (uint64_t)(-rc)); fd_puts(cfd, ")\n");
+		return;
+	}
+	/* XNU arm64 struct stat64: st_dev@0(4), st_mode@4(2), st_nlink@6(2), st_ino@8(8), uid@16(4), gid@20(4), rdev@24(4), size@72(8) */
+	uint16_t mode = *(uint16_t *)(st + 4);
+	uint32_t rdev = *(uint32_t *)(st + 24);
+	uint64_t size = *(uint64_t *)(st + 72);
+	fd_puts(cfd, path);
+	fd_puts(cfd, ": mode=0x"); fd_puthex(cfd, mode, 4);
+	fd_puts(cfd, " rdev=0x"); fd_puthex(cfd, rdev, 8);
+	fd_puts(cfd, " size="); fd_putu64(cfd, size);
+	fd_puts(cfd, "\n");
+}
+
+static void cmd_sysctl(int cfd, const char *arg)
+{
+	/* Parse "a.b" numeric MIB (e.g. "1.4" for kern.version, "6.24" for hw.memsize) */
+	int mib[4];
+	uint32_t n = 0;
+	const char *p = arg;
+	while (*p && n < 4) {
+		mib[n++] = (int)parse_u64(p);
+		while (*p && *p != '.') p++;
+		if (*p == '.') p++;
+	}
+	if (n == 0) {
+		fd_puts(cfd, "usage: sysctl <a.b>  (e.g. 1.1=ostype 1.2=osrel 1.4=version 6.3=ncpu 6.24=memsize)\n");
+		return;
+	}
+	uint8_t buf[256];
+	size_t len = sizeof(buf) - 1;
+	memset(buf, 0, sizeof(buf));
+	int rc = sys_sysctl(mib, n, buf, &len, NULL, 0);
+	if (rc < 0) {
+		fd_puts(cfd, "sysctl failed (err="); fd_putu64(cfd, (uint64_t)(-rc)); fd_puts(cfd, ")\n");
+		return;
+	}
+	if (len == 4) {
+		fd_putu64(cfd, *(uint32_t *)buf); fd_puts(cfd, "\n");
+	} else if (len == 8 && (buf[0] < 0x20 || buf[1] == 0)) {
+		fd_putu64(cfd, *(uint64_t *)buf); fd_puts(cfd, "\n");
+	} else {
+		buf[len] = 0;
+		fd_puts(cfd, (char *)buf); fd_puts(cfd, "\n");
+	}
+}
+
+static void handle_client(int cfd, int con_fd)
+{
+	char line[256];
+	fd_puts(cfd, "Welcome to sweet-sh on Nokia 7.2 (XNU arm64). Type 'help'.\n");
+	for (;;) {
+		fd_puts(cfd, "ddv-xnu# ");
+		size_t pos = 0;
+		while (pos + 1 < sizeof(line)) {
+			char ch;
+			long r = sys_read(cfd, &ch, 1);
+			if (r <= 0) return;
+			if (ch == '\r') continue;
+			if (ch == '\n') break;
+			line[pos++] = ch;
+		}
+		line[pos] = '\0';
+		if (pos == 0) continue;
+
+		if (scmp(line, "exit") == 0 || scmp(line, "quit") == 0) {
+			fd_puts(cfd, "bye\n");
+			return;
+		} else if (scmp(line, "help") == 0) {
+			fd_puts(cfd,
+				"Commands:\n"
+				"  fastfetch        - render fastfetch on phone screen & shell\n"
+				"  fb <msg>         - print message on phone framebuffer console\n"
+				"  ls [path]        - list directory (default /)\n"
+				"  cat <path>       - read file\n"
+				"  stat <path>      - stat file/device node\n"
+				"  sysctl <a.b>     - query numeric MIB (1.4=version, 6.3=ncpu, 6.24=memsize)\n"
+				"  mem <hex> [n]    - dump n 32-bit words at virtual address\n"
+				"  exit             - close session (PID 1 stays alive)\n");
+		} else if (scmp(line, "fastfetch") == 0 || scmp(line, "neofetch") == 0) {
+			print_fastfetch(con_fd);
+			print_fastfetch(cfd);
+		} else if (sncmp(line, "fb ", 3) == 0) {
+			fd_puts(con_fd, "[host] ");
+			fd_puts(con_fd, line + 3);
+			fd_puts(con_fd, "\n");
+			fd_puts(cfd, "sent to /dev/console\n");
+		} else if (scmp(line, "ls") == 0) {
+			cmd_ls(cfd, "/");
+		} else if (sncmp(line, "ls ", 3) == 0) {
+			cmd_ls(cfd, line + 3);
+		} else if (sncmp(line, "cat ", 4) == 0) {
+			cmd_cat(cfd, line + 4);
+		} else if (sncmp(line, "stat ", 5) == 0) {
+			cmd_stat(cfd, line + 5);
+		} else if (sncmp(line, "sysctl ", 7) == 0) {
+			cmd_sysctl(cfd, line + 7);
+		} else if (sncmp(line, "mem ", 4) == 0) {
+			const char *p = line + 4;
+			uint64_t addr = parse_u64(p);
+			while (*p && *p != ' ') p++;
+			while (*p == ' ') p++;
+			uint64_t cnt = *p ? parse_u64(p) : 4;
+			if (cnt > 64) cnt = 64;
+			volatile uint32_t *ptr = (volatile uint32_t *)(uintptr_t)addr;
+			for (uint64_t i = 0; i < cnt; i++) {
+				fd_puts(cfd, "0x"); fd_puthex(cfd, addr + i * 4, 16);
+				fd_puts(cfd, ": 0x"); fd_puthex(cfd, ptr[i], 8);
+				fd_puts(cfd, "\n");
+			}
+		} else {
+			fd_puts(cfd, "unknown command (try 'help')\n");
+		}
+	}
+}
+
+void sweet_main(void)
+{
+	int con = sys_open("/dev/console", O_RDWR, 0);
+	if (con < 0) {
+		for (;;) {}
+	}
+
+	print_fastfetch(con);
+
+	int srv = sys_socket(AF_INET, SOCK_STREAM, 0);
+	if (srv < 0) {
+		fd_puts(con, "sweet-sh: socket() failed\n");
+		for (;;) {
+			struct xnu_timeval tv = { 10, 0, 0 };
+			sys_select(0, NULL, NULL, NULL, &tv);
+		}
+	}
+
+	int one = 1;
+	sys_setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+	struct xnu_sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_len = sizeof(sa);
+	sa.sin_family = AF_INET;
+	sa.sin_port = __builtin_bswap16(2323);
+	sa.sin_addr = 0;
+
+	if (sys_bind(srv, &sa, sizeof(sa)) < 0 || sys_listen(srv, 2) < 0) {
+		fd_puts(con, "sweet-sh: bind/listen failed\n");
+	} else {
+		fd_puts(con, "sweet-sh: listening on 192.168.7.2:2323\n");
+	}
+
+	for (;;) {
+		struct xnu_sockaddr_in peer;
+		uint32_t plen = sizeof(peer);
+		int cfd = sys_accept(srv, &peer, &plen);
+		if (cfd >= 0) {
+			fd_puts(con, "sweet-sh: client connected\n");
+			handle_client(cfd, con);
+			sys_close(cfd);
+			fd_puts(con, "sweet-sh: client disconnected\n");
+		} else {
+			struct xnu_timeval tv = { 1, 0, 0 };
+			sys_select(0, NULL, NULL, NULL, &tv);
+		}
+	}
+}
