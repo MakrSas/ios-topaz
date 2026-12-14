@@ -396,7 +396,7 @@ static void cmd_dmesg(int cfd)
 {
 	int oid[8]; uint32_t n = 0;
 	if (sysctl_name2oid("kern.msgbuf", oid, &n) < 0) { fd_puts(cfd, "dmesg: no kern.msgbuf\n"); return; }
-	char buf[65536]; size_t len = sizeof(buf) - 1;
+	static char buf[65536]; size_t len = sizeof(buf) - 1;
 	if (sys_sysctl(oid, n, buf, &len, NULL, 0) < 0) { fd_puts(cfd, "dmesg: read failed\n"); return; }
 	buf[len] = 0; fd_puts(cfd, buf);
 }
