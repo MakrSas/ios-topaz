@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 --- a/bsd/dev/sweet_cpufreq.c
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -1,54 +1,186 @@
+@@ -1,54 +1,185 @@
  /*
 - * topaz: run the Gold cluster at its top frequency. SM6225 cpufreq-hw
 - * (qcom,cpufreq-hw, freq-domain1 at 0xf523000; msm-4.19 qcom-cpufreq-hw.c
@@ -22,7 +22,6 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
  #include <sys/systm.h>
 +#include <sys/sysctl.h>
 +#include <kern/clock.h>
-+#include <kern/sched.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
  #include <machine/machine_routines.h>
@@ -154,7 +153,7 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 +			}
 +			continue;
 +		}
-+		runnable = sched_run_buckets[TH_BUCKET_RUN];
++		runnable = sched_run_buckets[0] + sched_run_buckets[1] + sched_run_buckets[2];
 +		if (runnable >= 2u) {
 +			hold = 6u;
 +			if (osm_cur_idx != max_idx) {
