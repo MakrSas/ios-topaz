@@ -89,7 +89,7 @@ new file mode 100644
 +} __attribute__((packed));
 +
 +static vm_offset_t sdhc_base;
-+static bool sweet_emmc_probed;
++/* live probe enabled */
 +static int sweet_emmc_parts = 0;
 +
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_parts, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -105,11 +105,11 @@ new file mode 100644
 +    &sweet_emmc_status, 0, "Last eMMC probe result");
 +int sweet_emmc_probe_now(void);
 +static int
-+sysctl_emmc_probe(sysctl_oid_t *oidp, void *arg1, int arg2, struct sysctl_req *req)
++sysctl_emmc_probe(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 +{
 +	int v = 0;
 +	int err = sysctl_handle_int(oidp, &v, 0, req);
-+	if (err != 0 || req->newptr == NULL) return err;
++	if (err != 0 || req->newptr == 0) return err;
 +	if (v != 0) sweet_emmc_status = sweet_emmc_probe_now();
 +	return 0;
 +}
