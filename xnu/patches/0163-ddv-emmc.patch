@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,621 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -253,7 +253,7 @@ new file mode 100644
 +sd_read_block_pio(uint32_t lba, uint8_t buf[512])
 +{
 +	uint32_t st = 0;
-+	uint32_t i;
++	uint32_t i, w, t;
 +	int err = sd_wait_clear(PRESENT_CMD_INHIBIT | PRESENT_DAT_INHIBIT, 50000u);
 +	if (err) {
 +		return err;
@@ -278,14 +278,30 @@ new file mode 100644
 +		    lba, err, st, sd_rd32(SDHCI_PRESENT_STATE));
 +		return err;
 +	}
++	/* Gate every word on Buffer-Read-Enable so a shallow FIFO drains fully. */
 +	for (i = 0; i < 128u; i++) {
-+		uint32_t w = sd_rd32(SDHCI_BUFFER);
++		for (t = 0; t < 100000u; t++) {
++			if (sd_rd32(SDHCI_PRESENT_STATE) & (1u << 7)) {
++				break;
++			}
++			delay(1);
++		}
++		w = sd_rd32(SDHCI_BUFFER);
 +		memcpy(buf + i * 4u, &w, 4u);
 +	}
-+	err = sd_wait_int(INT_XFER_COMPLETE, 100000u, &st);
-+	if (err) {
-+		printf("SWEET EMMC: CMD17(LBA %u) xfer err=%d st=0x%x\n", lba, err, st);
-+		return err;
++	st = 0;
++	for (t = 0; t < 100000u; t++) {
++		st = sd_rd32(SDHCI_INT_STATUS);
++		if (st & (INT_XFER_COMPLETE | INT_ERROR_MASK)) {
++			break;
++		}
++		delay(1);
++	}
++	sd_wr32(SDHCI_INT_STATUS, st);
++	if ((st & INT_XFER_COMPLETE) == 0u) {
++		printf("SWEET EMMC: CMD17(LBA %u) xfer err st=0x%x pstate=0x%x\n",
++		    lba, st, sd_rd32(SDHCI_PRESENT_STATE));
++		return EIO;
 +	}
 +	return 0;
 +}
