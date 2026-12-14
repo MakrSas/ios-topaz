@@ -392,6 +392,54 @@ static void cmd_bench(int cfd)
 	fd_puts(cfd, " ms (chk=0x"); fd_puthex(cfd, acc, 8); fd_puts(cfd, ")\n");
 }
 
+static void cmd_dmesg(int cfd)
+{
+	int oid[8]; uint32_t n = 0;
+	if (sysctl_name2oid("kern.msgbuf", oid, &n) < 0) { fd_puts(cfd, "dmesg: no kern.msgbuf\n"); return; }
+	char buf[65536]; size_t len = sizeof(buf) - 1;
+	if (sys_sysctl(oid, n, buf, &len, NULL, 0) < 0) { fd_puts(cfd, "dmesg: read failed\n"); return; }
+	buf[len] = 0; fd_puts(cfd, buf);
+}
+
+static uint64_t parse_u(const char *s)
+{
+	uint64_t v = 0; int base = 10;
+	if (s[0]=='0' && (s[1]=='x'||s[1]=='X')) { base=16; s+=2; }
+	for (;; s++) {
+		int d;
+		if (*s>='0'&&*s<='9') d=*s-'0';
+		else if (base==16&&*s>='a'&&*s<='f') d=*s-'a'+10;
+		else if (base==16&&*s>='A'&&*s<='F') d=*s-'A'+10;
+		else break;
+		v = v*base + (uint64_t)d;
+	}
+	return v;
+}
+
+static void wr_oid(const char *name, int val)
+{
+	int oid[8]; uint32_t n=0; size_t sz=sizeof(int);
+	if (sysctl_name2oid(name, oid, &n) < 0) return;
+	sys_sysctl(oid, n, NULL, &sz, &val, sizeof(val));
+}
+
+static void cmd_emmc(int cfd, const char *arg)
+{
+	int oid[8]; uint32_t n=0; size_t sz=sizeof(int); int st=-1;
+	if (arg[0]) {
+		const char *sp = arg;
+		while (*sp==' ') sp++;
+		wr_oid("hw.sweet_emmc_clk_div", (int)parse_u(sp));
+		while (*sp && *sp!=' ') sp++;
+		while (*sp==' ') sp++;
+		if (*sp) wr_oid("hw.sweet_emmc_vspec_clr", (int)parse_u(sp));
+	}
+	wr_oid("hw.sweet_emmc_probe", 1);
+	if (sysctl_name2oid("hw.sweet_emmc_status", oid, &n) == 0)
+		sys_sysctl(oid, n, &st, &sz, NULL, 0);
+	fd_puts(cfd, "emmc: status="); fd_putu64(cfd, (uint64_t)(int64_t)st); fd_puts(cfd, " (0=ok)\n");
+}
+
 static void handle_client(int cfd, int con_fd)
 {
 	char line[256];
@@ -423,6 +471,8 @@ static void handle_client(int cfd, int con_fd)
 				"  stat <path>      - stat file/device node\n"
 				"  cpufreq [0|1|2]  - get/set SDM660 cpufreq mode (0=off, 1=dyn, 2=max)\n"
 				"  bench            - run 100M-iter CPU benchmark (gettimeofday)\n"
+				"  dmesg            - dump kernel message buffer (kern.msgbuf)\n"
+				"  emmc [div] [clr] - retune + re-run eMMC probe (live)\n"
 				"  sysctl <a.b>     - query numeric MIB (1.4=version, 6.3=ncpu, 6.24=memsize)\n"
 				"  mem <hex> [n]    - dump n 32-bit words at virtual address\n"
 				"  exit             - close session (PID 1 stays alive)\n");
@@ -442,6 +492,10 @@ static void handle_client(int cfd, int con_fd)
 			cmd_cat(cfd, line + 4);
 		} else if (sncmp(line, "stat ", 5) == 0) {
 			cmd_stat(cfd, line + 5);
+		} else if (sncmp(line, "emmc", 4) == 0) {
+			cmd_emmc(cfd, line+4);
+		} else if (scmp(line, "dmesg") == 0) {
+			cmd_dmesg(cfd);
 		} else if (scmp(line, "bench") == 0) {
 			cmd_bench(cfd);
 		} else if (scmp(line, "cpufreq") == 0) {

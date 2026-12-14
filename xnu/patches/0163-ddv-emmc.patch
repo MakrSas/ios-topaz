@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,475 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -94,6 +94,27 @@ new file mode 100644
 +
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_parts, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &sweet_emmc_parts, 0, "Detected GPT partition count on SDM660 eMMC");
++static int sweet_emmc_clk_div = 0;
++static uint32_t sweet_emmc_vspec_clr = 0u;
++static int sweet_emmc_status = -1;
++SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_clk_div, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sweet_emmc_clk_div, 0, "SDHCI clock divisor (0 = ABL bypass)");
++SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_vspec_clr, CTLFLAG_RW | CTLFLAG_LOCKED,
++    (int *)&sweet_emmc_vspec_clr, 0, "Bits to clear in CORE_VENDOR_SPEC");
++SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_status, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sweet_emmc_status, 0, "Last eMMC probe result");
++int sweet_emmc_probe_now(void);
++static int
++sysctl_emmc_probe(sysctl_oid_t *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++	int v = 0;
++	int err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err != 0 || req->newptr == NULL) return err;
++	if (v != 0) sweet_emmc_status = sweet_emmc_probe_now();
++	return 0;
++}
++SYSCTL_PROC(_hw, OID_AUTO, sweet_emmc_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_emmc_probe, "I", "Write 1 to (re)run eMMC probe");
 +
 +static inline uint32_t sd_rd32(uint32_t off) { return *(volatile uint32_t *)(sdhc_base + off); }
 +static inline void sd_wr32(uint32_t off, uint32_t v) { *(volatile uint32_t *)(sdhc_base + off) = v; }
@@ -285,8 +306,7 @@ new file mode 100644
 +	if (base_mhz == 0u) {
 +		base_mhz = 200u;
 +	}
-+	uint32_t div = (base_mhz * 1000u) / 800u;   /* ~400 kHz init */
-+	if (div == 0u) div = 1u;
++	uint32_t div = (uint32_t)sweet_emmc_clk_div;
 +	if (div > 255u) div = 255u;
 +	sd_wr16(SDHCI_CLOCK_CONTROL, 0u);
 +	sd_wr16(SDHCI_CLOCK_CONTROL, (uint16_t)((div << 8) | 1u));
@@ -307,8 +327,7 @@ new file mode 100644
 +	uint32_t vspec0 = sd_rd32(MSM_CORE_VENDOR_SPEC);
 +	/* NO RESET_ALL / DLL park: they kill the SDCC core clock (clk bit1=0). */
 +	sd_wr16(SDHCI_HOST_CONTROL2, 0u);
-+	uint32_t v = vspec0 & ~(CORE_HC_SELECT_IN_EN | CORE_HC_SELECT_IN_MASK |
-+	    CORE_CLK_PWRSAVE | CORE_PWRSAVE_DLL);
++	uint32_t v = vspec0 & ~sweet_emmc_vspec_clr;
 +	sd_wr32(MSM_CORE_VENDOR_SPEC, v);
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
 +	sd_set_init_clock();
@@ -349,13 +368,8 @@ new file mode 100644
 +}
 +
 +int
-+sweet_emmc_init(void)
++sweet_emmc_probe_now(void)
 +{
-+	if (sweet_emmc_probed) {
-+		return 0;
-+	}
-+	sweet_emmc_probed = true;
-+
 +	vm_offset_t gcc = ml_io_map(SDM660_GCC_SDCC1_PA, 0x1000u);
 +	if (gcc == 0) {
 +		return ENXIO;
@@ -468,6 +482,11 @@ new file mode 100644
 +		sd_test_adma2_read(sec);
 +	}
 +	return 0;
++}
++int
++sweet_emmc_init(void)
++{
++	return sweet_emmc_probe_now();
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
