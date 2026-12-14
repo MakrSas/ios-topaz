@@ -302,7 +302,7 @@ static void cmd_sysctl(int cfd, const char *arg)
 {
 	/* Parse "a.b" numeric MIB (e.g. "1.4" for kern.version, "6.24" for hw.memsize) */
 	int mib[4];
-	uint32_t n = 0;
+	uint32_t n = 8;
 	const char *p = arg;
 	while (*p && n < 4) {
 		mib[n++] = (int)parse_u64(p);
@@ -394,9 +394,9 @@ static void cmd_bench(int cfd)
 
 static void cmd_dmesg(int cfd)
 {
-	int oid[8]; uint32_t n = 0;
+	int oid[8]; uint32_t n = 8;
 	if (sysctl_name2oid("kern.msgbuf", oid, &n) < 0) { fd_puts(cfd, "dmesg: no kern.msgbuf\n"); return; }
-	static char buf[65536]; size_t len = sizeof(buf) - 1;
+	char buf[65536]; size_t len = sizeof(buf) - 1;
 	if (sys_sysctl(oid, n, buf, &len, NULL, 0) < 0) { fd_puts(cfd, "dmesg: read failed\n"); return; }
 	buf[len] = 0; fd_puts(cfd, buf);
 }
@@ -418,26 +418,51 @@ static uint64_t parse_u(const char *s)
 
 static void wr_oid(const char *name, int val)
 {
-	int oid[8]; uint32_t n=0; size_t sz=sizeof(int);
+	int oid[8]; uint32_t n=8; size_t sz=sizeof(int);
 	if (sysctl_name2oid(name, oid, &n) < 0) return;
 	sys_sysctl(oid, n, NULL, &sz, &val, sizeof(val));
 }
 
+static void cmd_reg(int cfd, const char *arg)
+{
+	int oid[8]; uint32_t n=8; size_t sz=sizeof(int); int val=0;
+	const char *sp = arg;
+	while (*sp==' ') sp++;
+	if (!*sp) { fd_puts(cfd, "usage: reg <off> [val]\n"); return; }
+	wr_oid("hw.sweet_emmc_reg_off", (int)parse_u(sp));
+	while (*sp && *sp!=' ') sp++;
+	while (*sp==' ') sp++;
+	if (*sp) wr_oid("hw.sweet_emmc_reg_val", (int)parse_u(sp));
+	if (sysctl_name2oid("hw.sweet_emmc_reg_val", oid, &n) == 0)
+		sys_sysctl(oid, n, &val, &sz, NULL, 0);
+	fd_puts(cfd, "reg: 0x"); fd_puthex(cfd, (uint32_t)val, 8); fd_puts(cfd, "\n");
+}
+
 static void cmd_emmc(int cfd, const char *arg)
 {
-	int oid[8]; uint32_t n=0; size_t sz=sizeof(int); int st=-1;
-	if (arg[0]) {
-		const char *sp = arg;
-		while (*sp==' ') sp++;
-		wr_oid("hw.sweet_emmc_clk_div", (int)parse_u(sp));
+	int oid[8]; uint32_t n=8; size_t sz=sizeof(int); int st=-1, parts=0;
+	const char *sp = arg;
+	while (*sp==' ') sp++;
+	if (*sp) {
+		wr_oid("hw.sweet_emmc_mode", (int)parse_u(sp));
 		while (*sp && *sp!=' ') sp++;
 		while (*sp==' ') sp++;
-		if (*sp) wr_oid("hw.sweet_emmc_vspec_clr", (int)parse_u(sp));
+		if (*sp) {
+			wr_oid("hw.sweet_emmc_bus_width", (int)parse_u(sp));
+			while (*sp && *sp!=' ') sp++;
+			while (*sp==' ') sp++;
+			if (*sp) wr_oid("hw.sweet_emmc_vspec_clr", (int)parse_u(sp));
+		}
 	}
 	wr_oid("hw.sweet_emmc_probe", 1);
 	if (sysctl_name2oid("hw.sweet_emmc_status", oid, &n) == 0)
 		sys_sysctl(oid, n, &st, &sz, NULL, 0);
-	fd_puts(cfd, "emmc: status="); fd_putu64(cfd, (uint64_t)(int64_t)st); fd_puts(cfd, " (0=ok)\n");
+	n=8; sz=sizeof(int);
+	if (sysctl_name2oid("hw.sweet_emmc_parts", oid, &n) == 0)
+		sys_sysctl(oid, n, &parts, &sz, NULL, 0);
+	fd_puts(cfd, "emmc: status="); fd_putu64(cfd, (uint64_t)(int64_t)st);
+	fd_puts(cfd, " parts="); fd_putu64(cfd, (uint64_t)(int64_t)parts);
+	fd_puts(cfd, " (0=ok)\n");
 }
 
 static void handle_client(int cfd, int con_fd)
@@ -472,7 +497,7 @@ static void handle_client(int cfd, int con_fd)
 				"  cpufreq [0|1|2]  - get/set SDM660 cpufreq mode (0=off, 1=dyn, 2=max)\n"
 				"  bench            - run 100M-iter CPU benchmark (gettimeofday)\n"
 				"  dmesg            - dump kernel message buffer (kern.msgbuf)\n"
-				"  emmc [div] [clr] - retune + re-run eMMC probe (live)\n"
+				"  emmc [mode] [w]  - run eMMC probe (mode 0|1, width 1|8)\n""  reg <off> [val]  - read/write SDHC1 (0..fff) or GCC (1000..1fff)\n"
 				"  sysctl <a.b>     - query numeric MIB (1.4=version, 6.3=ncpu, 6.24=memsize)\n"
 				"  mem <hex> [n]    - dump n 32-bit words at virtual address\n"
 				"  exit             - close session (PID 1 stays alive)\n");
@@ -492,6 +517,8 @@ static void handle_client(int cfd, int con_fd)
 			cmd_cat(cfd, line + 4);
 		} else if (sncmp(line, "stat ", 5) == 0) {
 			cmd_stat(cfd, line + 5);
+		} else if (sncmp(line, "reg", 3) == 0) {
+			cmd_reg(cfd, line+3);
 		} else if (sncmp(line, "emmc", 4) == 0) {
 			cmd_emmc(cfd, line+4);
 		} else if (scmp(line, "dmesg") == 0) {

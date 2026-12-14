@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,604 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -36,8 +36,11 @@ new file mode 100644
 +#define SDM660_GCC_SDCC1_PA     0x00116000u
 +#define GCC_SDCC1_APPS_CBCR     0x004u
 +#define GCC_SDCC1_AHB_CBCR      0x008u
-+#define GCC_SDCC1_APPS_CMD_RCGR 0x00cu
-+#define GCC_SDCC1_APPS_CFG_RCGR 0x010u
++#define GCC_SDCC1_APPS_CMD_RCGR 0x02cu
++#define GCC_SDCC1_APPS_CFG_RCGR 0x030u
++#define GCC_SDCC1_APPS_M        0x034u
++#define GCC_SDCC1_APPS_N        0x038u
++#define GCC_SDCC1_APPS_D        0x03cu
 +#define CBCR_ENABLE             (1u << 0)
 +#define CBCR_CLK_OFF            (1u << 31)
 +
@@ -69,8 +72,11 @@ new file mode 100644
 +#define MSM_CORE_DLL_CONFIG     0x200u
 +#define MSM_CORE_DLL_STATUS     0x208u
 +#define MSM_CORE_VENDOR_SPEC    0x20cu
++#define MSM_CORE_DDR_200_CFG    0x224u
 +#define MSM_CORE_PWRCTL_STATUS  0x240u
-+#define MSM_CORE_PWRCTL_CTL     0x244u
++
++#define CORE_CMDIN_RCLK_EN      (1u << 1)
++#define CORE_START_CDC_TRAFFIC  (1u << 6)
 +
 +#define PRESENT_CMD_INHIBIT     (1u << 0)
 +#define PRESENT_DAT_INHIBIT     (1u << 1)
@@ -94,21 +100,50 @@ new file mode 100644
 +static vm_offset_t cqhci_base;
 +
 +static int sweet_emmc_parts = 0;
-+static int sweet_emmc_mode = 0;
-+static int sweet_emmc_clk_div = 24;
++static int sweet_emmc_mode = 1;
++static int sweet_emmc_clk_div = 0;
 +static int sweet_emmc_vspec_clr = 0x3c000a;
++static int sweet_emmc_bus_width = 1;
 +static int sweet_emmc_status = -1;
++static int sweet_emmc_reg_off = 0x20c;
 +
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_parts, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &sweet_emmc_parts, 0, "Detected GPT partition count on SDM660 eMMC");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_mode, CTLFLAG_RW | CTLFLAG_LOCKED,
-+    &sweet_emmc_mode, 0, "0=ABL reuse + CMD5 wake, 1=CXO 19.2MHz + legacy SDR init");
++    &sweet_emmc_mode, 0, "0=ABL reuse, 1=GCC 400kHz + SDR init");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_clk_div, CTLFLAG_RW | CTLFLAG_LOCKED,
-+    &sweet_emmc_clk_div, 0, "SDHCI clock divisor (24 = 400kHz on 19.2MHz CXO)");
++    &sweet_emmc_clk_div, 0, "SDHCI_CLOCK_CONTROL divisor (0 for Qualcomm SDCC v5)");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_vspec_clr, CTLFLAG_RW | CTLFLAG_LOCKED,
 +    &sweet_emmc_vspec_clr, 0, "Bits to clear in CORE_VENDOR_SPEC");
++SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_bus_width, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sweet_emmc_bus_width, 0, "eMMC SDR bus width (1 or 8)");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_status, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &sweet_emmc_status, 0, "Last eMMC probe result");
++SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_reg_off, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sweet_emmc_reg_off, 0, "MMIO offset (0..0xfff=SDHC1, 0x1000..0x1fff=GCC)");
++
++static int
++sysctl_emmc_reg_val(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	uint32_t off = (uint32_t)sweet_emmc_reg_off;
++	vm_offset_t base = (off >= 0x1000u) ? gcc_base : sdhc_base;
++	uint32_t reg = off & 0xffcu;
++	int v = 0;
++	int err;
++
++	if (base != 0) {
++		v = (int)(*(volatile uint32_t *)(base + reg));
++	}
++	err = sysctl_handle_int(oidp, &v, 0, req);
++	if (err != 0 || req->newptr == 0 || base == 0) {
++		return err;
++	}
++	*(volatile uint32_t *)(base + reg) = (uint32_t)v;
++	__asm__ volatile("dsb sy" ::: "memory");
++	return 0;
++}
++SYSCTL_PROC(_hw, OID_AUTO, sweet_emmc_reg_val, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_emmc_reg_val, "I", "Read/write 32-bit SDHC1/GCC register at sweet_emmc_reg_off");
 +
 +static int
 +sysctl_emmc_probe(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -129,7 +164,7 @@ new file mode 100644
 +static inline uint32_t sd_rd32(uint32_t off) { return *(volatile uint32_t *)(sdhc_base + off); }
 +static inline void sd_wr32(uint32_t off, uint32_t v) { *(volatile uint32_t *)(sdhc_base + off) = v; }
 +static inline uint16_t sd_rd16(uint32_t off) { return *(volatile uint16_t *)(sdhc_base + off); }
-+static inline void sd_wr16(uint32_t off, uint16_t v) { *(volatile uint16_t *)(sdhc_base + off) = v; }
++static inline void sd_wr16(uint16_t off, uint16_t v) { *(volatile uint16_t *)(sdhc_base + off) = v; }
 +static inline uint8_t sd_rd8(uint32_t off) { return *(volatile uint8_t *)(sdhc_base + off); }
 +static inline void sd_wr8(uint32_t off, uint8_t v) { *(volatile uint8_t *)(sdhc_base + off) = v; }
 +
@@ -212,24 +247,6 @@ new file mode 100644
 +		*resp0 = sd_rd32(SDHCI_RESPONSE0);
 +	}
 +	return 0;
-+}
-+
-+static int
-+sd_wake_from_abl_sleep(uint32_t *out_rca)
-+{
-+	uint32_t rca;
-+	uint32_t r1 = 0;
-+	for (rca = 1u; rca <= 2u; rca++) {
-+		if (sd_send_cmd(5u, rca << 16, 0x1bu, &r1) == 0) {
-+			(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
-+			printf("SWEET EMMC: CMD5 wake rca=%u r1=0x%x\n", rca, r1);
-+			if (out_rca) {
-+				*out_rca = rca;
-+			}
-+			return 0;
-+		}
-+	}
-+	return EIO;
 +}
 +
 +static int
@@ -340,12 +357,16 @@ new file mode 100644
 +}
 +
 +static void
-+gcc_sdcc1_set_xo_19m2(void)
++gcc_sdcc1_set_400khz(void)
 +{
 +	uint32_t i;
-+	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CFG_RCGR) = 0u; /* CXO 19.2MHz, div=1 */
++	/* 19.2MHz CXO / 16 (SRC_DIV=31) * (M=1 / N=3) = 400kHz */
++	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_M) = 1u;
++	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_N) = ~2u;
++	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_D) = ~3u;
++	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CFG_RCGR) = 0x201fu;
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CMD_RCGR) = 1u; /* UPDATE */
++	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CMD_RCGR) = 1u;
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	for (i = 0; i < 10000u; i++) {
 +		if ((*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CMD_RCGR) & 1u) == 0u) {
@@ -379,28 +400,34 @@ new file mode 100644
 +sd_legacy_init(void)
 +{
 +	uint32_t vspec0;
-+	uint32_t v;
++	uint32_t ddr200;
 +	uint32_t r1 = 0;
 +	uint32_t state;
 +	uint32_t i;
 +
-+	gcc_sdcc1_set_xo_19m2();
++	gcc_sdcc1_set_400khz();
++
++	/* Match post-CMD0 1-bit SDR card state */
++	sd_wr8(SDHCI_HOST_CONTROL, 0x00u);
++	sd_wr16(SDHCI_HOST_CONTROL2, 0x0000u);
 +
 +	vspec0 = sd_rd32(MSM_CORE_VENDOR_SPEC);
-+	sd_wr16(SDHCI_HOST_CONTROL2, 0u);
-+	v = vspec0 & ~(uint32_t)sweet_emmc_vspec_clr;
-+	sd_wr32(MSM_CORE_VENDOR_SPEC, v);
++	sd_wr32(MSM_CORE_VENDOR_SPEC, vspec0 & ~(uint32_t)sweet_emmc_vspec_clr);
++
++	ddr200 = sd_rd32(MSM_CORE_DDR_200_CFG);
++	sd_wr32(MSM_CORE_DDR_200_CFG, ddr200 & ~(CORE_CMDIN_RCLK_EN | CORE_START_CDC_TRAFFIC));
++
++	sd_sw_reset(0x06u);
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
 +	sd_set_init_clock();
 +	sd_wr8(SDHCI_TIMEOUT_CONTROL, 0x0eu);
 +
-+	printf("SWEET EMMC: legacy rcg=0x%x/0x%x vspec=0x%x dllcfg=0x%x clk=0x%x\n",
++	printf("SWEET EMMC: legacy rcg=0x%x/0x%x hc=0x%x vspec=0x%x ddr200=0x%x clk=0x%x\n",
 +	    *(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CMD_RCGR),
 +	    *(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CFG_RCGR),
-+	    sd_rd32(MSM_CORE_VENDOR_SPEC), sd_rd32(MSM_CORE_DLL_CONFIG),
-+	    sd_rd16(SDHCI_CLOCK_CONTROL));
++	    sd_rd8(SDHCI_HOST_CONTROL), sd_rd32(MSM_CORE_VENDOR_SPEC),
++	    sd_rd32(MSM_CORE_DDR_200_CFG), sd_rd16(SDHCI_CLOCK_CONTROL));
 +
-+	(void)sd_wake_from_abl_sleep(NULL);
 +	(void)sd_send_cmd(0u, 0u, 0x00u, &r1);
 +	for (i = 0; i < 1000u; i++) {
 +		if (sd_send_cmd(1u, 0x40ff8080u, 0x02u, &r1) != 0) {
@@ -423,11 +450,20 @@ new file mode 100644
 +		return EIO;
 +	}
 +	(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
++	if (sweet_emmc_bus_width == 8) {
++		/* CMD6: Write EXT_CSD[183] (BUS_WIDTH) = 2 (8-bit SDR) */
++		if (sd_send_cmd(6u, 0x03b70200u, 0x1bu, &r1) != 0) {
++			return EIO;
++		}
++		(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
++		sd_wr8(SDHCI_HOST_CONTROL, 0x20u);
++	}
 +	if (sd_send_cmd(13u, EMMC_RCA << 16, 0x1au, &r1) != 0) {
 +		return EIO;
 +	}
 +	state = (r1 >> 9) & 0xfu;
-+	printf("SWEET EMMC: legacy CMD13 r1=0x%x (state=%u)\n", r1, state);
++	printf("SWEET EMMC: legacy CMD13 r1=0x%x (state=%u width=%d)\n",
++	    r1, state, sweet_emmc_bus_width);
 +	return (state == 4u) ? 0 : EIO;
 +}
 +
@@ -486,10 +522,10 @@ new file mode 100644
 +	    sd_rd32(SDHCI_CAPABILITIES), sd_rd32(SDHCI_PRESENT_STATE),
 +	    sd_rd8(SDHCI_HOST_CONTROL), sd_rd8(SDHCI_POWER_CONTROL),
 +	    sd_rd16(SDHCI_CLOCK_CONTROL), sd_rd16(SDHCI_HOST_CONTROL2));
-+	printf("SWEET EMMC: vspec=0x%x dllcfg=0x%x dllst=0x%x pwrctl=0x%x arg=0x%x resp0=0x%x\n",
-+	    sd_rd32(MSM_CORE_VENDOR_SPEC), sd_rd32(MSM_CORE_DLL_CONFIG),
-+	    sd_rd32(MSM_CORE_DLL_STATUS), sd_rd32(MSM_CORE_PWRCTL_STATUS),
-+	    sd_rd32(SDHCI_ARGUMENT), sd_rd32(SDHCI_RESPONSE0));
++	printf("SWEET EMMC: vspec=0x%x ddr200=0x%x dllcfg=0x%x dllst=0x%x pwrctl=0x%x\n",
++	    sd_rd32(MSM_CORE_VENDOR_SPEC), sd_rd32(MSM_CORE_DDR_200_CFG),
++	    sd_rd32(MSM_CORE_DLL_CONFIG), sd_rd32(MSM_CORE_DLL_STATUS),
++	    sd_rd32(MSM_CORE_PWRCTL_STATUS));
 +
 +	cqcfg = *(volatile uint32_t *)(cqhci_base + CQHCI_CQCFG);
 +	if (cqcfg & 1u) {
@@ -502,10 +538,8 @@ new file mode 100644
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
 +
 +	if (sweet_emmc_mode == 0) {
-+		uint32_t rca = EMMC_RCA;
 +		uint32_t r1 = 0;
-+		(void)sd_wake_from_abl_sleep(&rca);
-+		if (sd_send_cmd(13u, rca << 16, 0x1au, &r1) != 0) {
++		if (sd_send_cmd(13u, EMMC_RCA << 16, 0x1au, &r1) != 0) {
 +			printf("SWEET EMMC: ABL-reuse CMD13 failed\n");
 +			return EIO;
 +		}
