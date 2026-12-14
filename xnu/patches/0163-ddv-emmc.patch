@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,456 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -305,15 +305,11 @@ new file mode 100644
 +{
 +	/* Full reset drops ABL HS200/HS400 + DLL state; go legacy, slow, self-contained. */
 +	uint32_t vspec0 = sd_rd32(MSM_CORE_VENDOR_SPEC);
-+	sd_sw_reset(0x1u);
++	/* NO RESET_ALL / DLL park: they kill the SDCC core clock (clk bit1=0). */
 +	sd_wr16(SDHCI_HOST_CONTROL2, 0u);
-+	/* keep ABL pad/drive bits; drop HS200/400 select + clock power-save */
 +	uint32_t v = vspec0 & ~(CORE_HC_SELECT_IN_EN | CORE_HC_SELECT_IN_MASK |
 +	    CORE_CLK_PWRSAVE | CORE_PWRSAVE_DLL);
 +	sd_wr32(MSM_CORE_VENDOR_SPEC, v);
-+	/* park DLL so the legacy (non-DLL) clock path is used */
-+	sd_wr32(MSM_CORE_DLL_CONFIG, sd_rd32(MSM_CORE_DLL_CONFIG) |
-+	    CORE_DLL_PDN | CORE_DLL_RST);
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
 +	sd_set_init_clock();
 +	sd_wr8(SDHCI_TIMEOUT_CONTROL, 0x0eu);
