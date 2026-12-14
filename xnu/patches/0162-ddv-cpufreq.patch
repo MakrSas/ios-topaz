@@ -1,38 +1,38 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: stizelt <stizelt@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 21:50:00 +0100
-Subject: [PATCH] ddv: safe SDM660 OSM DCVS vote cpufreq for Kryo 260 Gold
+Date: Mon, 14 Dec 2026 08:00:00 +0100
+Subject: [PATCH] ddv: SDM660 Silver+Gold OSM DCVS vote cpufreq with live sysctl control
 
-Avoid XPU-protected OSM config/LUT registers (+0x1004/+0x1154) that cause
-an early EL1 abort on TZ-initialized SDM660 devices. Use the sdm660.dtsi
-perfcl OPP table and vote solely via DCVS_PERF_STATE_DESIRED_REG (0x179c1f10),
-defaulting to mode=0 at boot unless enabled via sweetcpufreq=1 or sysctl.
+Vote via HLOS DCVS_PERF_STATE_DESIRED_REG on both SDM660 OSM domains:
+  - Cluster 0 (Silver / pwrcl): 0x179c0000 + 0x1f10 = 0x179c1f10
+  - Cluster 1 (Gold / perfcl):  0x179c2000 + 0x1f10 = 0x179c3f10
+
+Default to mode=0 at boot for safe USB bringup, and always start the
+control thread so sweetcpufreq=1 or sysctl hw.sweet_cpufreq_mode=1|2
+takes effect immediately.
 ---
- bsd/dev/sweet_cpufreq.c | 180 +++++++++++++++++++++++++++++++++++++++---------
- 1 file changed, 146 insertions(+), 34 deletions(-)
+ bsd/dev/sweet_cpufreq.c | 183 ++++++++++++++++++++++++++++++++++------
+ 1 file changed, 156 insertions(+), 27 deletions(-)
 
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
-index 94c7552..5b92d14 100644
+index 94c7552..8c1e410 100644
 --- a/bsd/dev/sweet_cpufreq.c
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -1,54 +1,156 @@
+@@ -1,54 +1,183 @@
  /*
 - * topaz: run the Gold cluster at its top frequency. SM6225 cpufreq-hw
 - * (qcom,cpufreq-hw, freq-domain1 at 0xf523000; msm-4.19 qcom-cpufreq-hw.c
 - * layout): LUT at +0x110, 32-byte rows, PERF_STATE at +0x920.
 - * Nothing scales it down again: there is no XNU cpufreq driver yet.
-+ * ddv (SDM660): Gold cluster (perfcl) CPU frequency scaling via Qualcomm
-+ * Operating State Manager HLOS vote register (DCVS_PERF_STATE_DESIRED_REG
-+ * at 0x179c1f10 = 0x179c0000 base + 0x1f10 offset).
-+ *
-+ * Config/LUT pages (+0x1004..+0x1eff) are TZ XPU-protected on production
-+ * SDM660 firmware, so we use the sdm660.dtsi perfcl-speedbin1 OPP list and
-+ * touch only the 0x179c1000 page when mode != 0.
++ * ddv (SDM660): Silver (pwrcl) + Gold (perfcl) CPU frequency scaling via
++ * Qualcomm Operating State Manager HLOS DCVS vote registers:
++ *   - Silver (domain 0, 0x179c0000): DCVS_PERF_STATE_DESIRED_REG at 0x179c1f10
++ *   - Gold   (domain 1, 0x179c2000): DCVS_PERF_STATE_DESIRED_REG at 0x179c3f10
 + *
 + * Boot-arg sweetcpufreq or sysctl hw.sweet_cpufreq_mode:
 + *   0 = untouched (default at boot so USB shell always comes up)
-+ *   1 = dynamic load-based scaling (300..2208 MHz)
-+ *   2 = pin at peak Gold P-state (2208 MHz)
++ *   1 = dynamic load-based scaling (300..1843 MHz Silver, 300..2208 MHz Gold)
++ *   2 = pin both clusters at peak P-state (1843 MHz Silver, 2208 MHz Gold)
   */
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <sys/param.h>
@@ -54,16 +54,20 @@ index 94c7552..5b92d14 100644
 -#define CPUFREQ_LUT_ROW         0x20u
 -#define CPUFREQ_PERF_STATE      0x920u
 -#define CPUFREQ_LUT_MAX         12
-+/* SDM660 OSM base is 0x179c0000. DCVS_PERF_STATE_DESIRED_REG is at 0x1F10 */
-+#define SDM660_OSM_DCVS_PAGE_PA 0x179c1000u
-+#define OSM_PERF_DESIRED_OFF    0x0f10u
++#define SDM660_OSM_SILVER_PAGE_PA 0x179c1000u
++#define SDM660_OSM_GOLD_PAGE_PA   0x179c3000u
++#define OSM_PERF_DESIRED_OFF      0x0f10u
 +
-+static const uint32_t osm_perfcl_mhz[] = {
++static const uint32_t osm_silver_mhz[] = {
++	300, 634, 902, 1114, 1402, 1536, 1843
++};
++static const uint32_t osm_gold_mhz[] = {
 +	300, 1114, 1402, 1747, 1958, 2150, 2208
 +};
-+#define OSM_OPP_COUNT ((uint32_t)(sizeof(osm_perfcl_mhz) / sizeof(osm_perfcl_mhz[0])))
++#define OSM_OPP_COUNT ((uint32_t)(sizeof(osm_gold_mhz) / sizeof(osm_gold_mhz[0])))
 +
-+static vm_offset_t osm_dcvs_page;
++static vm_offset_t osm_silver_page;
++static vm_offset_t osm_gold_page;
 +static uint32_t osm_cur_idx;
 +static int sweet_cpufreq_mode = 0;
 +static int sweet_cpufreq_mhz = 0;
@@ -71,37 +75,52 @@ index 94c7552..5b92d14 100644
 +static bool sweet_cpufreq_started;
 +
 +SYSCTL_INT(_hw, OID_AUTO, sweet_cpufreq_mode, CTLFLAG_RW | CTLFLAG_LOCKED,
-+    &sweet_cpufreq_mode, 0, "SDM660 Gold cluster cpufreq mode (0=off, 1=dynamic, 2=max)");
++    &sweet_cpufreq_mode, 0, "SDM660 cpufreq mode (0=off, 1=dynamic, 2=max)");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_cpufreq_mhz, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &sweet_cpufreq_mhz, 0, "Target SDM660 Gold cluster frequency in MHz");
++
++static bool
++osm_map_pages(void)
++{
++	if (osm_silver_page == 0) {
++		osm_silver_page = ml_io_map(SDM660_OSM_SILVER_PAGE_PA, 0x1000u);
++		if (osm_silver_page == 0) {
++			printf("SWEET CPUFREQ: ml_io_map(0x%x) failed\n", SDM660_OSM_SILVER_PAGE_PA);
++			return false;
++		}
++		uint32_t s_prev = *(volatile uint32_t *)(osm_silver_page + OSM_PERF_DESIRED_OFF);
++		__asm__ volatile("dmb oshld" ::: "memory");
++		printf("SWEET CPUFREQ: Silver 0x179c1f10 initial=%u\n", s_prev);
++	}
++	if (osm_gold_page == 0) {
++		osm_gold_page = ml_io_map(SDM660_OSM_GOLD_PAGE_PA, 0x1000u);
++		if (osm_gold_page == 0) {
++			printf("SWEET CPUFREQ: ml_io_map(0x%x) failed\n", SDM660_OSM_GOLD_PAGE_PA);
++			return false;
++		}
++		uint32_t g_prev = *(volatile uint32_t *)(osm_gold_page + OSM_PERF_DESIRED_OFF);
++		__asm__ volatile("dmb oshld" ::: "memory");
++		printf("SWEET CPUFREQ: Gold   0x179c3f10 initial=%u\n", g_prev);
++	}
++	return true;
++}
 +
 +static void
 +osm_vote_pstate(uint32_t idx)
 +{
-+	printf("SWEET CPUFREQ: osm_vote_pstate(%u) called\n", idx);
 +	if (idx >= OSM_OPP_COUNT) {
 +		idx = OSM_OPP_COUNT - 1u;
 +	}
-+	if (osm_dcvs_page == 0) {
-+		printf("SWEET CPUFREQ: mapping page 0x%x\n", SDM660_OSM_DCVS_PAGE_PA);
-+		osm_dcvs_page = ml_io_map(SDM660_OSM_DCVS_PAGE_PA, 0x1000u);
-+		if (osm_dcvs_page == 0) {
-+			printf("SWEET CPUFREQ: ml_io_map(0x%x) failed\n", SDM660_OSM_DCVS_PAGE_PA);
-+			sweet_cpufreq_mode = 0;
-+			return;
-+		}
-+		printf("SWEET CPUFREQ: mapped to VA 0x%lx, reading initial value...\n", (unsigned long)osm_dcvs_page);
-+		uint32_t prev = *(volatile uint32_t *)(osm_dcvs_page + OSM_PERF_DESIRED_OFF);
-+		__asm__ volatile("dmb oshld" ::: "memory");
-+		printf("SWEET CPUFREQ: 0x179c1f10 initial desired=%u\n", prev);
++	if (!osm_map_pages()) {
++		sweet_cpufreq_mode = 0;
++		return;
 +	}
-+	printf("SWEET CPUFREQ: writing index %u to 0x179c1f10\n", idx);
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	*(volatile uint32_t *)(osm_dcvs_page + OSM_PERF_DESIRED_OFF) = idx;
++	*(volatile uint32_t *)(osm_silver_page + OSM_PERF_DESIRED_OFF) = idx;
++	*(volatile uint32_t *)(osm_gold_page + OSM_PERF_DESIRED_OFF) = idx;
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	osm_cur_idx = idx;
-+	sweet_cpufreq_mhz = (int)osm_perfcl_mhz[idx];
-+	printf("SWEET CPUFREQ: vote complete, now at %u MHz\n", sweet_cpufreq_mhz);
++	sweet_cpufreq_mhz = (int)osm_gold_mhz[idx];
 +}
 +
 +static void
@@ -121,20 +140,22 @@ index 94c7552..5b92d14 100644
 +	(void)arg;
 +	(void)result;
 +
-+	printf("SWEET CPUFREQ: thread started\n");
-+
 +	for (;;) {
 +		sweet_cpufreq_wait_ms(50);
 +		int mode = sweet_cpufreq_mode;
 +		if (mode <= 0) {
-+			last_mode = 0;
++			if (last_mode != 0) {
++				printf("SWEET CPUFREQ: mode=0 (idle)\n");
++				last_mode = 0;
++			}
 +			continue;
 +		}
 +		uint32_t max_idx = OSM_OPP_COUNT - 1u;
-+		if (last_mode == 0) {
++		if (last_mode != mode) {
 +			last_mode = mode;
 +			osm_vote_pstate(max_idx);
-+			printf("SWEET CPUFREQ: active mode=%d (%u MHz)\n", mode, osm_perfcl_mhz[max_idx]);
++			printf("SWEET CPUFREQ: mode=%d -> Silver %u MHz / Gold %u MHz\n",
++			    mode, osm_silver_mhz[max_idx], osm_gold_mhz[max_idx]);
 +			continue;
 +		}
 +		if (mode >= 2) {
@@ -143,7 +164,6 @@ index 94c7552..5b92d14 100644
 +			}
 +			continue;
 +		}
-+		/* FIX: Use TH_BUCKET_RUN, not index 0 (which is TH_BUCKET_FIXPRI) */
 +		uint32_t runnable = sched_run_buckets[TH_BUCKET_RUN];
 +		if (runnable >= 2u) {
 +			hold = 6u;
@@ -164,9 +184,7 @@ index 94c7552..5b92d14 100644
 -	int on = 1;
 -	PE_parse_boot_argn("sweetcpufreq", &on, sizeof(on));
 -	if (!on) {
-+	printf("SWEET CPUFREQ: sweet_cpufreq_max() called\n");
 +	if (sweet_cpufreq_started) {
-+		printf("SWEET CPUFREQ: already started, returning\n");
  		return 0;
  	}
 -	vm_offset_t b = ml_io_map(CPUFREQ_GOLD_PA, 0x1000);
@@ -192,25 +210,22 @@ index 94c7552..5b92d14 100644
 +	(void)PE_parse_boot_argn("sweetcpufreq", &mode, sizeof(mode));
 +	sweet_cpufreq_mode = mode;
 +
-+	printf("SWEET CPUFREQ: boot arg mode=%d\n", mode);
-+
 +	if (mode > 0) {
-+		printf("SWEET CPUFREQ: mode > 0, voting for max P-state\n");
 +		osm_vote_pstate(OSM_OPP_COUNT - 1u);
-+	}
-+	printf("SWEET CPUFREQ: ready (mode=%d, enable via sweetcpufreq=1 or sysctl hw.sweet_cpufreq_mode)\n", mode);
+ 	}
+-	uint32_t old = *(volatile uint32_t *)(b + CPUFREQ_PERF_STATE);
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	*(volatile uint32_t *)(b + CPUFREQ_PERF_STATE) = best;
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	printf("SWEET CPUFREQ: gold perf state %u -> %u (%u MHz)\n", old, best, bestKHz / 1000);
++	printf("SWEET CPUFREQ: ready (mode=%d, toggle via sysctl hw.sweet_cpufreq_mode=1|2)\n", mode);
 +
-+	/* Only start thread if mode=1 (dynamic scaling) */
-+	if (mode == 1) {
-+		printf("SWEET CPUFREQ: starting scaling thread\n");
-+		thread_t thread;
-+		kern_return_t kr = kernel_thread_start(sweet_cpufreq_thread, NULL, &thread);
-+		if (kr == KERN_SUCCESS) {
-+			printf("SWEET CPUFREQ: thread started successfully\n");
-+			thread_deallocate(thread);
-+		} else {
-+			printf("SWEET CPUFREQ: kernel_thread_start failed with kr=%d\n", kr);
-+		}
++	thread_t thread;
++	kern_return_t kr = kernel_thread_start(sweet_cpufreq_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("SWEET CPUFREQ: thread start failed (kr=%d)\n", kr);
 +	}
  	return 0;
  }

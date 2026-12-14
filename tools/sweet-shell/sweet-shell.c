@@ -331,6 +331,44 @@ static void cmd_sysctl(int cfd, const char *arg)
 	}
 }
 
+static int sysctl_name2oid(const char *name, int *oid, uint32_t *oid_len)
+{
+	int q[2] = { 0, 3 }; /* CTL_UNSPEC, name2oid */
+	size_t bytes = (*oid_len) * sizeof(int);
+	int rc = sys_sysctl(q, 2, oid, &bytes, (void *)name, slen(name));
+	if (rc < 0) return rc;
+	*oid_len = (uint32_t)(bytes / sizeof(int));
+	return 0;
+}
+
+static void cmd_cpufreq(int cfd, const char *arg)
+{
+	int mode_oid[8], mhz_oid[8];
+	uint32_t mode_n = 8, mhz_n = 8;
+	if (sysctl_name2oid("hw.sweet_cpufreq_mode", mode_oid, &mode_n) < 0 ||
+	    sysctl_name2oid("hw.sweet_cpufreq_mhz", mhz_oid, &mhz_n) < 0) {
+		fd_puts(cfd, "cpufreq: sysctl OIDs not found\n");
+		return;
+	}
+	int mode = 0, mhz = 0;
+	size_t sz = sizeof(int);
+	if (*arg >= '0' && *arg <= '2') {
+		int next = *arg - '0';
+		int rc = sys_sysctl(mode_oid, mode_n, &mode, &sz, &next, sizeof(next));
+		if (rc < 0) {
+			fd_puts(cfd, "cpufreq: write failed (err="); fd_putu64(cfd, (uint64_t)(-rc)); fd_puts(cfd, ")\n");
+			return;
+		}
+	}
+	sz = sizeof(int);
+	sys_sysctl(mode_oid, mode_n, &mode, &sz, NULL, 0);
+	sz = sizeof(int);
+	sys_sysctl(mhz_oid, mhz_n, &mhz, &sz, NULL, 0);
+	fd_puts(cfd, "cpufreq: mode="); fd_putu64(cfd, (uint64_t)mode);
+	fd_puts(cfd, " target_gold="); fd_putu64(cfd, (uint64_t)mhz);
+	fd_puts(cfd, " MHz\n");
+}
+
 static void handle_client(int cfd, int con_fd)
 {
 	char line[256];
@@ -360,6 +398,7 @@ static void handle_client(int cfd, int con_fd)
 				"  ls [path]        - list directory (default /)\n"
 				"  cat <path>       - read file\n"
 				"  stat <path>      - stat file/device node\n"
+				"  cpufreq [0|1|2]  - get/set SDM660 cpufreq mode (0=off, 1=dyn, 2=max)\n"
 				"  sysctl <a.b>     - query numeric MIB (1.4=version, 6.3=ncpu, 6.24=memsize)\n"
 				"  mem <hex> [n]    - dump n 32-bit words at virtual address\n"
 				"  exit             - close session (PID 1 stays alive)\n");
@@ -379,6 +418,10 @@ static void handle_client(int cfd, int con_fd)
 			cmd_cat(cfd, line + 4);
 		} else if (sncmp(line, "stat ", 5) == 0) {
 			cmd_stat(cfd, line + 5);
+		} else if (scmp(line, "cpufreq") == 0) {
+			cmd_cpufreq(cfd, "");
+		} else if (sncmp(line, "cpufreq ", 8) == 0) {
+			cmd_cpufreq(cfd, line + 8);
 		} else if (sncmp(line, "sysctl ", 7) == 0) {
 			cmd_sysctl(cfd, line + 7);
 		} else if (sncmp(line, "mem ", 4) == 0) {
