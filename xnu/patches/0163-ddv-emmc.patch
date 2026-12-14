@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,460 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -62,6 +62,13 @@ new file mode 100644
 +#define SDHCI_ADMA_ADDRESS      0x58u
 +#define SDHCI_ADMA_ADDRESS_HI   0x5cu
 +#define MSM_CORE_DLL_STATUS     0x208u
++#define MSM_CORE_DLL_CONFIG     0x200u
++#define CORE_DLL_PDN            (1u << 29)
++#define CORE_DLL_RST            (1u << 30)
++#define CORE_CLK_PWRSAVE        (1u << 1)
++#define CORE_PWRSAVE_DLL        (1u << 3)
++#define CORE_HC_SELECT_IN_EN    (1u << 18)
++#define CORE_HC_SELECT_IN_MASK  (7u << 19)
 +#define MSM_CORE_VENDOR_SPEC    0x20cu
 +
 +#define PRESENT_CMD_INHIBIT     (1u << 0)
@@ -297,12 +304,22 @@ new file mode 100644
 +sd_legacy_init(void)
 +{
 +	/* Full reset drops ABL HS200/HS400 + DLL state; go legacy, slow, self-contained. */
++	uint32_t vspec0 = sd_rd32(MSM_CORE_VENDOR_SPEC);
 +	sd_sw_reset(0x1u);
 +	sd_wr16(SDHCI_HOST_CONTROL2, 0u);
-+	sd_wr32(MSM_CORE_VENDOR_SPEC, 0u);
++	/* keep ABL pad/drive bits; drop HS200/400 select + clock power-save */
++	uint32_t v = vspec0 & ~(CORE_HC_SELECT_IN_EN | CORE_HC_SELECT_IN_MASK |
++	    CORE_CLK_PWRSAVE | CORE_PWRSAVE_DLL);
++	sd_wr32(MSM_CORE_VENDOR_SPEC, v);
++	/* park DLL so the legacy (non-DLL) clock path is used */
++	sd_wr32(MSM_CORE_DLL_CONFIG, sd_rd32(MSM_CORE_DLL_CONFIG) |
++	    CORE_DLL_PDN | CORE_DLL_RST);
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
 +	sd_set_init_clock();
 +	sd_wr8(SDHCI_TIMEOUT_CONTROL, 0x0eu);
++	printf("SWEET EMMC: legacy vspec=0x%x dllcfg=0x%x clk=0x%x\n",
++	    sd_rd32(MSM_CORE_VENDOR_SPEC), sd_rd32(MSM_CORE_DLL_CONFIG),
++	    sd_rd16(SDHCI_CLOCK_CONTROL));
 +
 +	uint32_t r1 = 0;
 +	(void)sd_send_cmd(0u, 0u, 0x00u, &r1);                 /* CMD0 -> idle */
