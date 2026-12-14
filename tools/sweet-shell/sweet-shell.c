@@ -76,9 +76,9 @@ static inline long syscall6(long num, long a0, long a1, long a2, long a3, long a
 	__asm__ volatile(
 		"svc #0x80\n\t"
 		"cset %1, cs\n\t"
-		: "+r"(x0), "=r"(err)
-		: "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16)
-		: "memory", "cc"
+		: "+r"(x0), "=r"(err), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x16)
+		:
+		: "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17", "memory", "cc"
 	);
 	return err ? -x0 : x0;
 }
@@ -359,6 +359,8 @@ static void cmd_cpufreq(int cfd, const char *arg)
 			fd_puts(cfd, "cpufreq: write failed (err="); fd_putu64(cfd, (uint64_t)(-rc)); fd_puts(cfd, ")\n");
 			return;
 		}
+		struct xnu_timeval tv = { 0, 70000, 0 };
+		sys_select(0, NULL, NULL, NULL, &tv);
 	}
 	sz = sizeof(int);
 	sys_sysctl(mode_oid, mode_n, &mode, &sz, NULL, 0);
@@ -367,6 +369,27 @@ static void cmd_cpufreq(int cfd, const char *arg)
 	fd_puts(cfd, "cpufreq: mode="); fd_putu64(cfd, (uint64_t)mode);
 	fd_puts(cfd, " target_gold="); fd_putu64(cfd, (uint64_t)mhz);
 	fd_puts(cfd, " MHz\n");
+}
+
+static uint64_t xnu_now_us(void)
+{
+	struct xnu_timeval tv = { 0, 0, 0 };
+	syscall6(116, (long)&tv, 0, 0, 0, 0, 0); /* SYS_gettimeofday */
+	return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+}
+
+static void cmd_bench(int cfd)
+{
+	uint64_t acc = 1;
+	uint64_t t0 = xnu_now_us();
+	for (uint64_t i = 1; i <= 100000000ULL; i++) {
+		acc = acc * 6364136223846793005ULL + i;
+		__asm__ volatile("" : "+r"(acc));
+	}
+	uint64_t t1 = xnu_now_us();
+	uint64_t ms = (t1 >= t0) ? ((t1 - t0) / 1000ULL) : 0;
+	fd_puts(cfd, "bench: 100M iters in "); fd_putu64(cfd, ms);
+	fd_puts(cfd, " ms (chk=0x"); fd_puthex(cfd, acc, 8); fd_puts(cfd, ")\n");
 }
 
 static void handle_client(int cfd, int con_fd)
@@ -399,6 +422,7 @@ static void handle_client(int cfd, int con_fd)
 				"  cat <path>       - read file\n"
 				"  stat <path>      - stat file/device node\n"
 				"  cpufreq [0|1|2]  - get/set SDM660 cpufreq mode (0=off, 1=dyn, 2=max)\n"
+				"  bench            - run 100M-iter CPU benchmark (gettimeofday)\n"
 				"  sysctl <a.b>     - query numeric MIB (1.4=version, 6.3=ncpu, 6.24=memsize)\n"
 				"  mem <hex> [n]    - dump n 32-bit words at virtual address\n"
 				"  exit             - close session (PID 1 stays alive)\n");
@@ -418,6 +442,8 @@ static void handle_client(int cfd, int con_fd)
 			cmd_cat(cfd, line + 4);
 		} else if (sncmp(line, "stat ", 5) == 0) {
 			cmd_stat(cfd, line + 5);
+		} else if (scmp(line, "bench") == 0) {
+			cmd_bench(cfd);
 		} else if (scmp(line, "cpufreq") == 0) {
 			cmd_cpufreq(cfd, "");
 		} else if (sncmp(line, "cpufreq ", 8) == 0) {
