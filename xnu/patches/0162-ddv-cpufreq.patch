@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 --- a/bsd/dev/sweet_cpufreq.c
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -1,54 +1,177 @@
+@@ -1,54 +1,186 @@
  /*
 - * topaz: run the Gold cluster at its top frequency. SM6225 cpufreq-hw
 - * (qcom,cpufreq-hw, freq-domain1 at 0xf523000; msm-4.19 qcom-cpufreq-hw.c
@@ -22,6 +22,7 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
  #include <sys/systm.h>
 +#include <sys/sysctl.h>
 +#include <kern/clock.h>
++#include <kern/sched.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
  #include <machine/machine_routines.h>
@@ -65,13 +66,15 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 +static bool
 +osm_map_pages(void)
 +{
++	uint32_t s_prev, g_prev;
++
 +	if (osm_silver_page == 0) {
 +		osm_silver_page = ml_io_map(SDM660_OSM_SILVER_PAGE_PA, 0x1000u);
 +		if (osm_silver_page == 0) {
 +			printf("SWEET CPUFREQ: ml_io_map(0x%x) failed\n", SDM660_OSM_SILVER_PAGE_PA);
 +			return false;
 +		}
-+		uint32_t s_prev = *(volatile uint32_t *)(osm_silver_page + OSM_PERF_DESIRED_OFF);
++		s_prev = *(volatile uint32_t *)(osm_silver_page + OSM_PERF_DESIRED_OFF);
 +		__asm__ volatile("dmb oshld" ::: "memory");
 +		printf("SWEET CPUFREQ: Silver 0x179c1f10 initial=%u\n", s_prev);
 +	}
@@ -81,7 +84,7 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 +			printf("SWEET CPUFREQ: ml_io_map(0x%x) failed\n", SDM660_OSM_GOLD_PAGE_PA);
 +			return false;
 +		}
-+		uint32_t g_prev = *(volatile uint32_t *)(osm_gold_page + OSM_PERF_DESIRED_OFF);
++		g_prev = *(volatile uint32_t *)(osm_gold_page + OSM_PERF_DESIRED_OFF);
 +		__asm__ volatile("dmb oshld" ::: "memory");
 +		printf("SWEET CPUFREQ: Gold   0x179c3f10 initial=%u\n", g_prev);
 +	}
@@ -124,8 +127,12 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 +	(void)result;
 +
 +	for (;;) {
++		int mode;
++		uint32_t max_idx;
++		uint32_t runnable;
++
 +		sweet_cpufreq_wait_ms(50);
-+		int mode = sweet_cpufreq_mode;
++		mode = sweet_cpufreq_mode;
 +		if (mode <= 0) {
 +			if (last_mode != 0) {
 +				printf("SWEET CPUFREQ: mode=0 (idle)\n");
@@ -133,7 +140,7 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 +			}
 +			continue;
 +		}
-+		uint32_t max_idx = OSM_OPP_COUNT - 1u;
++		max_idx = OSM_OPP_COUNT - 1u;
 +		if (last_mode != mode) {
 +			last_mode = mode;
 +			osm_vote_pstate(max_idx);
@@ -147,7 +154,7 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 +			}
 +			continue;
 +		}
-+		uint32_t runnable = sched_run_buckets[TH_BUCKET_RUN];
++		runnable = sched_run_buckets[TH_BUCKET_RUN];
 +		if (runnable >= 2u) {
 +			hold = 6u;
 +			if (osm_cur_idx != max_idx) {
@@ -167,6 +174,10 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 -	int on = 1;
 -	PE_parse_boot_argn("sweetcpufreq", &on, sizeof(on));
 -	if (!on) {
++	int mode = 0;
++	thread_t thread;
++	kern_return_t kr;
++
 +	if (sweet_cpufreq_started) {
  		return 0;
  	}
@@ -175,7 +186,6 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 -		return -1;
 +	sweet_cpufreq_started = true;
 +
-+	int mode = 0;
 +	(void)PE_parse_boot_argn("sweetcpufreq", &mode, sizeof(mode));
 +	sweet_cpufreq_mode = mode;
 +
@@ -197,8 +207,7 @@ diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
 -		}
 +	printf("SWEET CPUFREQ: ready (mode=%d, toggle via sysctl hw.sweet_cpufreq_mode=1|2)\n", mode);
 +
-+	thread_t thread;
-+	kern_return_t kr = kernel_thread_start(sweet_cpufreq_thread, NULL, &thread);
++	kr = kernel_thread_start(sweet_cpufreq_thread, NULL, &thread);
 +	if (kr == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	} else {
