@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,391 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -53,6 +53,7 @@ new file mode 100644
 +#define SDHCI_HOST_CONTROL      0x28u
 +#define SDHCI_CLOCK_CONTROL     0x2cu
 +#define SDHCI_TIMEOUT_CONTROL   0x2eu
++#define SDHCI_SOFTWARE_RESET    0x2fu
 +#define SDHCI_INT_STATUS        0x30u
 +#define SDHCI_INT_ENABLE        0x34u
 +#define SDHCI_SIGNAL_ENABLE     0x38u
@@ -60,6 +61,8 @@ new file mode 100644
 +#define SDHCI_CAPABILITIES      0x40u
 +#define SDHCI_ADMA_ADDRESS      0x58u
 +#define SDHCI_ADMA_ADDRESS_HI   0x5cu
++#define MSM_CORE_DLL_STATUS     0x208u
++#define MSM_CORE_VENDOR_SPEC    0x20cu
 +
 +#define PRESENT_CMD_INHIBIT     (1u << 0)
 +#define PRESENT_DAT_INHIBIT     (1u << 1)
@@ -92,6 +95,19 @@ new file mode 100644
 +static inline uint8_t sd_rd8(uint32_t off) { return *(volatile uint8_t *)(sdhc_base + off); }
 +static inline void sd_wr8(uint32_t off, uint8_t v) { *(volatile uint8_t *)(sdhc_base + off) = v; }
 +
++static void
++sd_sw_reset(uint8_t mask)
++{
++	sd_wr8(SDHCI_SOFTWARE_RESET, mask);
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (uint32_t i = 0; i < 10000u; i++) {
++		if ((sd_rd8(SDHCI_SOFTWARE_RESET) & mask) == 0u) {
++			break;
++		}
++		delay(1);
++	}
++}
++
 +static int
 +sd_wait_clear(uint32_t mask, uint32_t timeout_us)
 +{
@@ -114,6 +130,7 @@ new file mode 100644
 +				*out_st = st;
 +			}
 +			sd_wr32(SDHCI_INT_STATUS, st);
++			sd_sw_reset(0x06u);
 +			return EIO;
 +		}
 +		if ((st & mask) == mask) {
@@ -128,6 +145,7 @@ new file mode 100644
 +	if (out_st) {
 +		*out_st = sd_rd32(SDHCI_INT_STATUS);
 +	}
++	sd_sw_reset(0x06u);
 +	return ETIMEDOUT;
 +}
 +
@@ -302,21 +320,25 @@ new file mode 100644
 +	sd_wr32(SDHCI_INT_ENABLE, 0xffffffffu);
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
 +
-+	printf("SWEET EMMC: cap=0x%x hc=0x%x clk=0x%x pstate=0x%x cqcfg=0x%x\n",
++	printf("SWEET EMMC: cap=0x%x hc=0x%x clk=0x%x vspec=0x%x dll=0x%x\n",
 +	    sd_rd32(SDHCI_CAPABILITIES), sd_rd8(SDHCI_HOST_CONTROL),
-+	    sd_rd16(SDHCI_CLOCK_CONTROL), sd_rd32(SDHCI_PRESENT_STATE), cqcfg);
++	    sd_rd16(SDHCI_CLOCK_CONTROL), sd_rd32(MSM_CORE_VENDOR_SPEC),
++	    sd_rd32(MSM_CORE_DLL_STATUS));
 +
++	/* Wake eMMC from JEDEC Sleep (slp -> stby) left by ABL, then select card (stby -> tran) */
 +	uint32_t r1 = 0;
++	if (sd_send_cmd(5u, EMMC_RCA << 16, 0x1bu, &r1) == 0) {
++		(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
++		printf("SWEET EMMC: CMD5 wake r1=0x%x\n", r1);
++	}
++	(void)sd_send_cmd(7u, EMMC_RCA << 16, 0x1bu, &r1);
++	(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
++
 +	if (sd_send_cmd(13u, EMMC_RCA << 16, 0x1au, &r1) != 0) {
 +		return EIO;
 +	}
 +	uint32_t state = (r1 >> 9) & 0xfu;
 +	printf("SWEET EMMC: CMD13 r1=0x%x (state=%u)\n", r1, state);
-+	if (state == 3u) {
-+		(void)sd_send_cmd(7u, EMMC_RCA << 16, 0x1bu, &r1);
-+		(void)sd_send_cmd(13u, EMMC_RCA << 16, 0x1au, &r1);
-+		state = (r1 >> 9) & 0xfu;
-+	}
 +	if (state != 4u) {
 +		printf("SWEET EMMC: card not in TRAN state (state=%u)\n", state);
 +		return EIO;
