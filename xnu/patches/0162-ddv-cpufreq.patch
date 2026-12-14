@@ -1,24 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: stizelt <stizelt@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 08:00:00 +0100
-Subject: [PATCH] ddv: SDM660 Silver+Gold OSM DCVS vote cpufreq with live sysctl control
-
-Vote via HLOS DCVS_PERF_STATE_DESIRED_REG on both SDM660 OSM domains:
-  - Cluster 0 (Silver / pwrcl): 0x179c0000 + 0x1f10 = 0x179c1f10
-  - Cluster 1 (Gold / perfcl):  0x179c2000 + 0x1f10 = 0x179c3f10
-
-Default to mode=0 at boot for safe USB bringup, and always start the
-control thread so sweetcpufreq=1 or sysctl hw.sweet_cpufreq_mode=1|2
-takes effect immediately.
----
- bsd/dev/sweet_cpufreq.c | 183 ++++++++++++++++++++++++++++++++++------
- 1 file changed, 156 insertions(+), 27 deletions(-)
-
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
-index 94c7552..8c1e410 100644
 --- a/bsd/dev/sweet_cpufreq.c
 +++ b/bsd/dev/sweet_cpufreq.c
-@@ -1,54 +1,183 @@
+@@ -1,54 +1,177 @@
  /*
 - * topaz: run the Gold cluster at its top frequency. SM6225 cpufreq-hw
 - * (qcom,cpufreq-hw, freq-domain1 at 0xf523000; msm-4.19 qcom-cpufreq-hw.c
@@ -190,7 +173,15 @@ index 94c7552..8c1e410 100644
 -	vm_offset_t b = ml_io_map(CPUFREQ_GOLD_PA, 0x1000);
 -	if (b == 0) {
 -		return -1;
--	}
++	sweet_cpufreq_started = true;
++
++	int mode = 0;
++	(void)PE_parse_boot_argn("sweetcpufreq", &mode, sizeof(mode));
++	sweet_cpufreq_mode = mode;
++
++	if (mode > 0) {
++		osm_vote_pstate(OSM_OPP_COUNT - 1u);
+ 	}
 -	uint32_t best = 0, bestKHz = 0, prevKHz = 0;
 -	for (uint32_t i = 0; i < CPUFREQ_LUT_MAX; i++) {
 -		uint32_t v = *(volatile uint32_t *)(b + CPUFREQ_FREQ_LUT + i * CPUFREQ_LUT_ROW);
@@ -204,20 +195,6 @@ index 94c7552..8c1e410 100644
 -			bestKHz = khz;
 -			best = i;
 -		}
-+	sweet_cpufreq_started = true;
-+
-+	int mode = 0;
-+	(void)PE_parse_boot_argn("sweetcpufreq", &mode, sizeof(mode));
-+	sweet_cpufreq_mode = mode;
-+
-+	if (mode > 0) {
-+		osm_vote_pstate(OSM_OPP_COUNT - 1u);
- 	}
--	uint32_t old = *(volatile uint32_t *)(b + CPUFREQ_PERF_STATE);
--	__asm__ volatile("dsb sy" ::: "memory");
--	*(volatile uint32_t *)(b + CPUFREQ_PERF_STATE) = best;
--	__asm__ volatile("dsb sy" ::: "memory");
--	printf("SWEET CPUFREQ: gold perf state %u -> %u (%u MHz)\n", old, best, bestKHz / 1000);
 +	printf("SWEET CPUFREQ: ready (mode=%d, toggle via sysctl hw.sweet_cpufreq_mode=1|2)\n", mode);
 +
 +	thread_t thread;
@@ -226,9 +203,12 @@ index 94c7552..8c1e410 100644
 +		thread_deallocate(thread);
 +	} else {
 +		printf("SWEET CPUFREQ: thread start failed (kr=%d)\n", kr);
-+	}
+ 	}
+-	uint32_t old = *(volatile uint32_t *)(b + CPUFREQ_PERF_STATE);
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	*(volatile uint32_t *)(b + CPUFREQ_PERF_STATE) = best;
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	printf("SWEET CPUFREQ: gold perf state %u -> %u (%u MHz)\n", old, best, bestKHz / 1000);
  	return 0;
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
--- 
-2.43.0
