@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,443 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -270,6 +270,71 @@ new file mode 100644
 +	}
 +}
 +
++static void
++sd_set_init_clock(void)
++{
++	uint32_t cap = sd_rd32(SDHCI_CAPABILITIES);
++	uint32_t base_mhz = (cap >> 8) & 0xffu;
++	if (base_mhz == 0u) {
++		base_mhz = 200u;
++	}
++	uint32_t div = (base_mhz * 1000u) / 800u;   /* ~400 kHz init */
++	if (div == 0u) div = 1u;
++	if (div > 255u) div = 255u;
++	sd_wr16(SDHCI_CLOCK_CONTROL, 0u);
++	sd_wr16(SDHCI_CLOCK_CONTROL, (uint16_t)((div << 8) | 1u));
++	for (uint32_t i = 0; i < 10000u; i++) {
++		if (sd_rd16(SDHCI_CLOCK_CONTROL) & 2u) {
++			break;
++		}
++		delay(1);
++	}
++	sd_wr16(SDHCI_CLOCK_CONTROL, (uint16_t)((div << 8) | 5u));
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static int
++sd_legacy_init(void)
++{
++	/* Full reset drops ABL HS200/HS400 + DLL state; go legacy, slow, self-contained. */
++	sd_sw_reset(0x1u);
++	sd_wr16(SDHCI_HOST_CONTROL2, 0u);
++	sd_wr32(MSM_CORE_VENDOR_SPEC, 0u);
++	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
++	sd_set_init_clock();
++	sd_wr8(SDHCI_TIMEOUT_CONTROL, 0x0eu);
++
++	uint32_t r1 = 0;
++	(void)sd_send_cmd(0u, 0u, 0x00u, &r1);                 /* CMD0 -> idle */
++	for (uint32_t i = 0; i < 1000u; i++) {              /* CMD1 -> poll OCR busy */
++		if (sd_send_cmd(1u, 0x40ff8080u, 0x02u, &r1) != 0) {
++			return EIO;
++		}
++		if (r1 & 0x80000000u) {
++			break;
++		}
++		delay(1000);
++	}
++	if ((r1 & 0x80000000u) == 0u) {
++		printf("SWEET EMMC: CMD1 busy timeout ocr=0x%x\n", r1);
++		return EIO;
++	}
++	(void)sd_send_cmd(2u, 0u, 0x01u, &r1);                 /* CMD2 -> CID (R2) */
++	if (sd_send_cmd(3u, EMMC_RCA << 16, 0x1au, &r1) != 0) { /* CMD3 -> set RCA */
++		return EIO;
++	}
++	if (sd_send_cmd(7u, EMMC_RCA << 16, 0x1bu, &r1) != 0) { /* CMD7 -> select */
++		return EIO;
++	}
++	(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
++	if (sd_send_cmd(13u, EMMC_RCA << 16, 0x1au, &r1) != 0) { /* CMD13 -> TRAN */
++		return EIO;
++	}
++	uint32_t state = (r1 >> 9) & 0xfu;
++	printf("SWEET EMMC: legacy CMD13 r1=0x%x (state=%u)\n", r1, state);
++	return (state == 4u) ? 0 : EIO;
++}
++
 +int
 +sweet_emmc_init(void)
 +{
@@ -325,22 +390,9 @@ new file mode 100644
 +	    sd_rd16(SDHCI_CLOCK_CONTROL), sd_rd32(MSM_CORE_VENDOR_SPEC),
 +	    sd_rd32(MSM_CORE_DLL_STATUS));
 +
-+	/* Wake eMMC from JEDEC Sleep (slp -> stby) left by ABL, then select card (stby -> tran) */
-+	uint32_t r1 = 0;
-+	if (sd_send_cmd(5u, EMMC_RCA << 16, 0x1bu, &r1) == 0) {
-+		(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
-+		printf("SWEET EMMC: CMD5 wake r1=0x%x\n", r1);
-+	}
-+	(void)sd_send_cmd(7u, EMMC_RCA << 16, 0x1bu, &r1);
-+	(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
-+
-+	if (sd_send_cmd(13u, EMMC_RCA << 16, 0x1au, &r1) != 0) {
-+		return EIO;
-+	}
-+	uint32_t state = (r1 >> 9) & 0xfu;
-+	printf("SWEET EMMC: CMD13 r1=0x%x (state=%u)\n", r1, state);
-+	if (state != 4u) {
-+		printf("SWEET EMMC: card not in TRAN state (state=%u)\n", state);
++	/* Clean legacy init (reset + ~400 kHz + CMD0/1/2/3/7/13) instead of trusting ABL. */
++	if (sd_legacy_init() != 0) {
++		printf("SWEET EMMC: legacy init failed\n");
 +		return EIO;
 +	}
 +
