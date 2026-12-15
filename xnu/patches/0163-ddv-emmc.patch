@@ -1129,3 +1129,18 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
  //
  //	Now check if we are trying to root on a memory device
  //
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -694,6 +694,12 @@
+ 	extern void sweet_hfs_register(void);
+ 	sweet_hfs_register();
+ #endif
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern int sweet_emmc_init(void);
++	(void)sweet_emmc_init();
++#endif
+ 
+ #if CONFIG_PROC_UUID_POLICY
+ 	/* Initial proc_uuid_policy subsystem */
