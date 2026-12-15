@@ -13,6 +13,12 @@ ld64.lld -arch arm64 -platform_version ios 16.0.0 16.0.0 -static -e _start \
 
 python3 sign_macho.py out/sweet-shell.unsigned out/ramdisk-init.macho
 
-SHIM_OUT=~/nokia72-xnu/ddv-shim/out
-[ -f "$SHIM_OUT/ramdisk-init.macho.orig" ] || cp -v "$SHIM_OUT/ramdisk-init.macho" "$SHIM_OUT/ramdisk-init.macho.orig"
-cp -fv out/ramdisk-init.macho "$SHIM_OUT/ramdisk-init.macho"
+# Usage: build.sh [DEST]   (DEST defaults to $SHIM_OUT/ramdisk-init.macho)
+# fetch-pack.sh / repack.sh pass DEST; SHIM_OUT can be overridden from the environment.
+SHIM_OUT="${SHIM_OUT:-$HOME/nokia72-xnu/ddv-shim/out}"
+DEST="${1:-$SHIM_OUT/ramdisk-init.macho}"
+case "$DEST" in /*) ;; *) echo "build.sh: DEST must be an absolute path (this script cd's): $DEST" >&2; exit 1 ;; esac
+if [ -f "$SHIM_OUT/ramdisk-init.macho" ] && [ ! -f "$SHIM_OUT/ramdisk-init.macho.orig" ]; then
+	cp -v "$SHIM_OUT/ramdisk-init.macho" "$SHIM_OUT/ramdisk-init.macho.orig"
+fi
+cp -fv out/ramdisk-init.macho "$DEST"

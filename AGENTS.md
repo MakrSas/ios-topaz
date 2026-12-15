@@ -1,5 +1,8 @@
 # Working on ios-sweet
 
+- On branch `ddv-sprout` (Nokia 7.2 / SDM660 port) read `ddv/README.md` FIRST: it has the
+  workflow, which tools are current vs. legacy, and known pitfalls. Do not add a new
+  script before checking its tooling map; update it when you do add one.
 - Read `NOTES.md` before starting; it contains the project goal, hardware facts,
   current blocker, local artifact locations and the next concrete action.
 - The user switches agents frequently. Update the active handoff in `NOTES.md`
