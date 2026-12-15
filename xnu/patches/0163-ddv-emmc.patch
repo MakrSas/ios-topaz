@@ -13,25 +13,35 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,1084 @@
 +/*
-+ * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
++ * ddv (SDM660): read-only SDHCI + GPT block/char driver for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
 +#include <sys/sysctl.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
 +#include <kern/clock.h>
++#include <kern/locks.h>
 +#include <machine/machine_routines.h>
 +#include <arm/caches_internal.h>
 +#include <vm/pmap.h>
 +#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
 +#include <libkern/libkern.h>
 +
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +int sweet_emmc_probe_now(void);
 +int sweet_emmc_init(void);
++int sweet_emmc_rootdev(const char *rd_name, dev_t *dev);
 +
 +#define SDM660_GCC_SDCC1_PA     0x00116000u
 +#define GCC_SDCC1_APPS_CBCR     0x004u
@@ -91,6 +101,11 @@ new file mode 100644
 +#define INT_ERROR_MASK          0xffff8000u
 +
 +#define EMMC_RCA                1u
++#define EMMC_MAX_PARTS          128u
++#define DMA_ALLOC_SIZE          0x14000u
++#define DMA_BOUNCE_OFF          0x04000u
++#define DMA_BOUNCE_SIZE         0x10000u
++#define DMA_MAX_BLOCKS          (DMA_BOUNCE_SIZE / 512u)
 +
 +struct adma2_desc64 {
 +	uint16_t attr;
@@ -99,28 +114,50 @@ new file mode 100644
 +	uint32_t addr_hi;
 +} __attribute__((packed));
 +
++struct sweet_gpt_slice {
++	uint64_t first_lba;
++	uint64_t last_lba;
++	char     name[37];
++};
++
++LCK_GRP_DECLARE(sweet_emmc_lck_grp, "sweet_emmc");
++LCK_MTX_DECLARE(sweet_emmc_lock, &sweet_emmc_lck_grp);
++
 +static vm_offset_t gcc_base;
 +static vm_offset_t sdhc_base;
 +static vm_offset_t cqhci_base;
++static vm_offset_t dma_va;
++static uint64_t dma_pa;
++
++static bool emmc_ready;
++static bool emmc_dev_registered;
++static int emmc_bmajor = -1;
++static int emmc_cmajor = -1;
++static uint64_t emmc_total_lba;
++static uint32_t emmc_num_slices;
++static struct sweet_gpt_slice emmc_slices[EMMC_MAX_PARTS];
 +
 +static int sweet_emmc_parts = 0;
 +static int sweet_emmc_mode = 1;
 +static int sweet_emmc_clk_div = 0;
 +static int sweet_emmc_vspec_clr = 0x3c000a;
-+static int sweet_emmc_bus_width = 1;
++static int sweet_emmc_bus_width = 8;
++static int sweet_emmc_hs = 1;
 +static int sweet_emmc_status = -1;
 +static int sweet_emmc_reg_off = 0x20c;
 +
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_parts, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &sweet_emmc_parts, 0, "Detected GPT partition count on SDM660 eMMC");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_mode, CTLFLAG_RW | CTLFLAG_LOCKED,
-+    &sweet_emmc_mode, 0, "0=ABL reuse, 1=GCC 400kHz + SDR init");
++    &sweet_emmc_mode, 0, "0=ABL reuse, 1=GCC + SDR init");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_clk_div, CTLFLAG_RW | CTLFLAG_LOCKED,
 +    &sweet_emmc_clk_div, 0, "SDHCI_CLOCK_CONTROL divisor (0 for Qualcomm SDCC v5)");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_vspec_clr, CTLFLAG_RW | CTLFLAG_LOCKED,
 +    &sweet_emmc_vspec_clr, 0, "Bits to clear in CORE_VENDOR_SPEC");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_bus_width, CTLFLAG_RW | CTLFLAG_LOCKED,
 +    &sweet_emmc_bus_width, 0, "eMMC SDR bus width (1 or 8)");
++SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_hs, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sweet_emmc_hs, 0, "1=switch to 50MHz High Speed SDR after init");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_status, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &sweet_emmc_status, 0, "Last eMMC probe result");
 +SYSCTL_INT(_hw, OID_AUTO, sweet_emmc_reg_off, CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -171,6 +208,25 @@ new file mode 100644
 +static inline void sd_wr16(uint16_t off, uint16_t v) { *(volatile uint16_t *)(sdhc_base + off) = v; }
 +static inline uint8_t sd_rd8(uint32_t off) { return *(volatile uint8_t *)(sdhc_base + off); }
 +static inline void sd_wr8(uint32_t off, uint8_t v) { *(volatile uint8_t *)(sdhc_base + off) = v; }
++
++static int
++sd_ensure_dma_buf(void)
++{
++	ppnum_t pn;
++	if (dma_va != 0) {
++		return 0;
++	}
++	if (kmem_alloc_contig(kernel_map, &dma_va, DMA_ALLOC_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	pn = pmap_find_phys(kernel_pmap, (addr64_t)dma_va);
++	if (!pn) {
++		return ENOMEM;
++	}
++	dma_pa = ptoa_64(pn);
++	return 0;
++}
 +
 +static void
 +sd_sw_reset(uint8_t mask)
@@ -282,7 +338,6 @@ new file mode 100644
 +		    lba, err, st, sd_rd32(SDHCI_PRESENT_STATE));
 +		return err;
 +	}
-+	/* Gate every word on BUFFER_READ_ENABLE (bit 11 = 0x800). */
 +	for (i = 0; i < 128u; i++) {
 +		for (t = 0; t < 200000u; t++) {
 +			if (sd_rd32(SDHCI_PRESENT_STATE) & (1u << 11)) {
@@ -317,89 +372,97 @@ new file mode 100644
 +}
 +
 +static int
-+sd_read_block_adma2(uint32_t lba, uint8_t out[512])
++sd_read_blocks_adma2(uint32_t lba, uint32_t nblocks)
 +{
-+	static vm_offset_t adma_va = 0;
-+	static uint64_t adma_pa = 0;
-+	vm_offset_t dma_va = adma_va;
-+	uint64_t pa = adma_pa;
 +	uint32_t cap = sd_rd32(SDHCI_CAPABILITIES);
-+	ppnum_t pn;
 +	struct adma2_desc64 *desc;
-+	uint8_t *dbuf;
 +	uint64_t dbuf_pa;
++	uint32_t xfer_bytes;
 +	uint8_t old_hc;
 +	uint16_t old_hc2;
++	uint16_t cmd_idx;
++	uint16_t xfer_mode;
 +	uint32_t st = 0;
 +	int err;
 +
++	if (nblocks == 0u || nblocks > DMA_MAX_BLOCKS) {
++		return EINVAL;
++	}
 +	if ((cap & (1u << 28)) == 0u) {
-+		printf("SWEET EMMC: 64-bit ADMA2 unsupported (cap=0x%x)\n", cap);
 +		return ENXIO;
 +	}
-+	if (dma_va == 0) {
-+		if (kmem_alloc_contig(kernel_map, &dma_va, PAGE_SIZE, PAGE_MASK, 0, 0,
-+		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-+			return ENOMEM;
-+		}
-+		pn = pmap_find_phys(kernel_pmap, (addr64_t)dma_va);
-+		if (!pn) {
-+			return ENOMEM;
-+		}
-+		pa = ptoa_64(pn);
-+		adma_va = dma_va;
-+		adma_pa = pa;
++	err = sd_ensure_dma_buf();
++	if (err != 0) {
++		return err;
 +	}
++	err = sd_wait_clear(PRESENT_CMD_INHIBIT | PRESENT_DAT_INHIBIT, 50000u);
++	if (err != 0) {
++		return err;
++	}
++
++	xfer_bytes = nblocks * 512u;
 +	desc = (struct adma2_desc64 *)(void *)dma_va;
-+	dbuf = (uint8_t *)(dma_va + 0x100u);
-+	dbuf_pa = pa + 0x100u;
++	dbuf_pa = dma_pa + DMA_BOUNCE_OFF;
 +
 +	desc->attr = 0x0027u;   /* TRAN | INT | END | VALID */
-+	desc->len = 512u;
++	desc->len = (xfer_bytes == 65536u) ? 0u : (uint16_t)xfer_bytes;
 +	desc->addr_lo = (uint32_t)dbuf_pa;
 +	desc->addr_hi = (uint32_t)(dbuf_pa >> 32);
-+	flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)dma_pa, DMA_ALLOC_SIZE, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +
 +	old_hc = sd_rd8(SDHCI_HOST_CONTROL);
 +	old_hc2 = sd_rd16(SDHCI_HOST_CONTROL2);
 +
++	cmd_idx = (nblocks > 1u) ? 18u : 17u;
++	xfer_mode = (nblocks > 1u) ? 0x0037u : 0x0013u; /* DMA | BLKCNT | [ACMD12 | MULTI] | RD */
++
 +	sd_wr8(SDHCI_HOST_CONTROL, (uint8_t)((old_hc & ~0x18u) | 0x18u));
 +	sd_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(old_hc2 | 0x3000u));
-+	sd_wr32(SDHCI_ADMA_ADDRESS, (uint32_t)pa);
-+	sd_wr32(SDHCI_ADMA_ADDRESS_HI, (uint32_t)(pa >> 32));
++	sd_wr32(SDHCI_ADMA_ADDRESS, (uint32_t)dma_pa);
++	sd_wr32(SDHCI_ADMA_ADDRESS_HI, (uint32_t)(dma_pa >> 32));
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
++	sd_wr8(SDHCI_TIMEOUT_CONTROL, 0x0eu);
 +	sd_wr16(SDHCI_BLOCK_SIZE, 0x7200u);
-+	sd_wr16(SDHCI_BLOCK_COUNT, 1u);
++	sd_wr16(SDHCI_BLOCK_COUNT, (uint16_t)nblocks);
 +	sd_wr32(SDHCI_ARGUMENT, lba);
-+	sd_wr16(SDHCI_TRANSFER_MODE, 0x0013u);
++	sd_wr16(SDHCI_TRANSFER_MODE, xfer_mode);
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	sd_wr16(SDHCI_COMMAND, (uint16_t)((17u << 8) | 0x3au));
++	sd_wr16(SDHCI_COMMAND, (uint16_t)((cmd_idx << 8) | 0x3au));
 +
-+	err = sd_wait_int(INT_CMD_COMPLETE | INT_XFER_COMPLETE, 100000u, &st);
++	err = sd_wait_int(INT_CMD_COMPLETE | INT_XFER_COMPLETE, 250000u, &st);
 +	sd_wr8(SDHCI_HOST_CONTROL, old_hc);
 +	sd_wr16(SDHCI_HOST_CONTROL2, old_hc2);
 +
-+	flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
++	flush_dcache64((addr64_t)(dma_pa + DMA_BOUNCE_OFF), xfer_bytes, TRUE);
 +	if (err != 0) {
-+		printf("SWEET EMMC: ADMA2(LBA %u) err=%d st=0x%x aerr=0x%x addr=0x%x:%x pstate=0x%x\n",
-+		    lba, err, st, sd_rd8(0x54u), sd_rd32(MSM_CORE_ADMA_ERR_ADDR1),
-+		    sd_rd32(MSM_CORE_ADMA_ERR_ADDR0), sd_rd32(SDHCI_PRESENT_STATE));
++		printf("SWEET EMMC: ADMA2 CMD%u(LBA %u+%u) err=%d st=0x%x aerr=0x%x addr=0x%x:%x pstate=0x%x\n",
++		    cmd_idx, lba, nblocks, err, st, sd_rd8(0x54u),
++		    sd_rd32(MSM_CORE_ADMA_ERR_ADDR1), sd_rd32(MSM_CORE_ADMA_ERR_ADDR0),
++		    sd_rd32(SDHCI_PRESENT_STATE));
 +		return EIO;
 +	}
-+	memcpy(out, dbuf, 512u);
 +	return 0;
 +}
 +
++static int
++sd_read_block_adma2(uint32_t lba, uint8_t out[512])
++{
++	int err = sd_read_blocks_adma2(lba, 1u);
++	if (err == 0) {
++		memcpy(out, (const void *)(dma_va + DMA_BOUNCE_OFF), 512u);
++	}
++	return err;
++}
++
 +static void
-+gcc_sdcc1_set_400khz(void)
++gcc_sdcc1_set_rcg(uint32_t m, uint32_t n_not, uint32_t d_not, uint32_t cfg_rcgr)
 +{
 +	uint32_t i;
-+	/* 19.2MHz CXO / 16 (SRC_DIV=31) * (M=1 / N=3) = 400kHz */
-+	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_M) = 1u;
-+	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_N) = ~2u;
-+	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_D) = ~3u;
-+	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CFG_RCGR) = 0x201fu;
++	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_M) = m;
++	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_N) = n_not;
++	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_D) = d_not;
++	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CFG_RCGR) = cfg_rcgr;
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	*(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CMD_RCGR) = 1u;
 +	__asm__ volatile("dsb sy" ::: "memory");
@@ -409,6 +472,20 @@ new file mode 100644
 +		}
 +		delay(1);
 +	}
++}
++
++static void
++gcc_sdcc1_set_400khz(void)
++{
++	/* 19.2MHz CXO (SRC_SEL=0) / 16 (SRC_DIV=31) * (M=1 / N=3) = 400kHz */
++	gcc_sdcc1_set_rcg(1u, ~2u, ~3u, 0x201fu);
++}
++
++static void
++gcc_sdcc1_set_50mhz(void)
++{
++	/* GPLL0_OUT_MAIN 600MHz (SRC_SEL=1) / 12 (SRC_DIV=23=0x17), bypass (MODE=0) = 50MHz */
++	gcc_sdcc1_set_rcg(0u, 0u, 0u, 0x0117u);
 +}
 +
 +static void
@@ -440,6 +517,8 @@ new file mode 100644
 +	uint32_t r1 = 0;
 +	uint32_t state;
 +	uint32_t i;
++	uint8_t hc = 0x00u;
++	uint32_t mhz = 0;
 +
 +	gcc_sdcc1_set_400khz();
 +
@@ -460,13 +539,6 @@ new file mode 100644
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
 +	sd_set_init_clock();
 +	sd_wr8(SDHCI_TIMEOUT_CONTROL, 0x0eu);
-+
-+	printf("SWEET EMMC: legacy rcg=0x%x/0x%x hc=0x%x vspec=0x%x vspec3=0x%x ddr200=0x%x clk=0x%x\n",
-+	    *(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CMD_RCGR),
-+	    *(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CFG_RCGR),
-+	    sd_rd8(SDHCI_HOST_CONTROL), sd_rd32(MSM_CORE_VENDOR_SPEC),
-+	    sd_rd32(MSM_CORE_VENDOR_SPEC3), sd_rd32(MSM_CORE_DDR_200_CFG),
-+	    sd_rd16(SDHCI_CLOCK_CONTROL));
 +
 +	(void)sd_send_cmd(0u, 0u, 0x00u, &r1);
 +	delay(2000);
@@ -510,15 +582,294 @@ new file mode 100644
 +			return EIO;
 +		}
 +		(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
-+		sd_wr8(SDHCI_HOST_CONTROL, 0x20u);
++		hc |= 0x20u;
++		sd_wr8(SDHCI_HOST_CONTROL, hc);
++	}
++	if (sweet_emmc_hs != 0) {
++		/* CMD6: Write EXT_CSD[185] (HS_TIMING) = 1 (High Speed 52MHz) */
++		if (sd_send_cmd(6u, 0x03b90100u, 0x1bu, &r1) == 0) {
++			(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
++			sd_wr16(SDHCI_CLOCK_CONTROL, 0u);
++			gcc_sdcc1_set_50mhz();
++			sd_wr8(SDHCI_HOST_CONTROL, (uint8_t)(hc | 0x04u));
++			sd_set_init_clock();
++			if (sd_send_cmd(13u, EMMC_RCA << 16, 0x1au, &r1) == 0 &&
++			    ((r1 >> 9) & 0xfu) == 4u) {
++				hc |= 0x04u;
++				mhz = 50u;
++			} else {
++				printf("SWEET EMMC: 50MHz HS check failed, reverting to 400kHz\n");
++				sd_wr16(SDHCI_CLOCK_CONTROL, 0u);
++				gcc_sdcc1_set_400khz();
++				sd_wr8(SDHCI_HOST_CONTROL, hc);
++				sd_set_init_clock();
++			}
++		}
 +	}
 +	if (sd_send_cmd(13u, EMMC_RCA << 16, 0x1au, &r1) != 0) {
 +		return EIO;
 +	}
 +	state = (r1 >> 9) & 0xfu;
-+	printf("SWEET EMMC: legacy CMD13 r1=0x%x (state=%u width=%d)\n",
-+	    r1, state, sweet_emmc_bus_width);
++	printf("SWEET EMMC: CMD13 r1=0x%x (state=%u width=%d clk=%uMHz rcg=0x%x)\n",
++	    r1, state, sweet_emmc_bus_width, mhz,
++	    *(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CFG_RCGR));
 +	return (state == 4u) ? 0 : EIO;
++}
++
++static bool
++se_get_slice(int unit, uint64_t *first_out, uint64_t *blocks_out)
++{
++	if (!emmc_ready || unit < 0) {
++		return false;
++	}
++	if (unit == 0) {
++		if (emmc_total_lba == 0u) {
++			return false;
++		}
++		if (first_out) {
++			*first_out = 0u;
++		}
++		if (blocks_out) {
++			*blocks_out = emmc_total_lba;
++		}
++		return true;
++	}
++	if ((uint32_t)unit > emmc_num_slices) {
++		return false;
++	}
++	const struct sweet_gpt_slice *sl = &emmc_slices[unit - 1];
++	if (sl->last_lba < sl->first_lba) {
++		return false;
++	}
++	if (first_out) {
++		*first_out = sl->first_lba;
++	}
++	if (blocks_out) {
++		*blocks_out = sl->last_lba - sl->first_lba + 1ull;
++	}
++	return true;
++}
++
++static int
++sweet_emmc_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!se_get_slice(minor(dev), NULL, NULL)) {
++		return ENXIO;
++	}
++	return (flags & FWRITE) ? EROFS : 0;
++}
++
++static int
++sweet_emmc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++sweet_emmc_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t first_lba = 0;
++	uint64_t slice_blocks = 0;
++	uint64_t off = (uint64_t)buf_blkno(bp) * 512ull;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes;
++	uint32_t done = 0;
++
++	buf_setresid(bp, count);
++	if (!(buf_flags(bp) & B_READ)) {
++		error = EROFS;
++		goto done_io;
++	}
++	if (!se_get_slice(minor(buf_device(bp)), &first_lba, &slice_blocks)) {
++		error = ENXIO;
++		goto done_io;
++	}
++	part_bytes = slice_blocks * 512ull;
++	if (off > part_bytes || (uint64_t)count > part_bytes - off) {
++		error = EINVAL;
++		goto done_io;
++	}
++	if (count == 0u) {
++		goto done_io;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done_io;
++	}
++
++	lck_mtx_lock(&sweet_emmc_lock);
++	while (done < count) {
++		uint64_t pos = off + (uint64_t)done;
++		uint64_t rel_lba = pos / 512ull;
++		uint32_t skip = (uint32_t)(pos % 512ull);
++		uint32_t rem_bytes = count - done;
++		uint64_t rem_lbas64 = slice_blocks - rel_lba;
++		uint32_t max_lbas = (rem_lbas64 > (uint64_t)DMA_MAX_BLOCKS) ?
++		    DMA_MAX_BLOCKS : (uint32_t)rem_lbas64;
++		uint32_t nblocks = (skip + rem_bytes + 511u) / 512u;
++		uint32_t avail;
++		uint32_t chunk;
++		if (nblocks > max_lbas) {
++			nblocks = max_lbas;
++		}
++		if (nblocks == 0u) {
++			nblocks = 1u;
++		}
++		error = sd_read_blocks_adma2((uint32_t)(first_lba + rel_lba), nblocks);
++		if (error != 0) {
++			break;
++		}
++		avail = nblocks * 512u - skip;
++		chunk = (rem_bytes < avail) ? rem_bytes : avail;
++		memcpy(vaddr + done, (const void *)(dma_va + DMA_BOUNCE_OFF + skip), chunk);
++		done += chunk;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&sweet_emmc_lock);
++	buf_unmap(bp);
++
++done_io:
++	if (error != 0) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++sweet_emmc_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
++{
++	uint32_t *f = (uint32_t *)(void *)data;
++	uint64_t *o = (uint64_t *)(void *)data;
++	uint64_t slice_blocks = 0;
++
++	if (!se_get_slice(minor(dev), NULL, &slice_blocks)) {
++		return ENXIO;
++	}
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = 512u;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		return (*f == 512u) ? 0 : EINVAL;
++	case DKIOCGETBLOCKCOUNT:
++		*o = slice_blocks;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = 0;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = DMA_MAX_BLOCKS;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++sweet_emmc_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return sweet_emmc_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++sweet_emmc_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return sweet_emmc_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++sweet_emmc_psize(dev_t dev)
++{
++	uint64_t slice_blocks = 0;
++	if (!se_get_slice(minor(dev), NULL, &slice_blocks)) {
++		return -1;
++	}
++	return (slice_blocks > (uint64_t)INT_MAX) ? INT_MAX : (int)slice_blocks;
++}
++
++static int
++sweet_emmc_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(sweet_emmc_strategy, NULL, dev, B_READ, minphys, uio, 512);
++}
++
++static int
++sweet_emmc_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw sweet_emmc_bdevsw = {
++	.d_open     = sweet_emmc_open,
++	.d_close    = sweet_emmc_close,
++	.d_strategy = sweet_emmc_strategy,
++	.d_ioctl    = sweet_emmc_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = sweet_emmc_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw sweet_emmc_cdevsw = {
++	.d_open       = sweet_emmc_open,
++	.d_close      = sweet_emmc_close,
++	.d_read       = sweet_emmc_read,
++	.d_write      = sweet_emmc_write,
++	.d_ioctl      = sweet_emmc_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static void
++sweet_emmc_register_devfs(void)
++{
++	uint32_t i;
++	if (emmc_dev_registered) {
++		return;
++	}
++	emmc_bmajor = bdevsw_add(-1, &sweet_emmc_bdevsw);
++	if (emmc_bmajor < 0) {
++		printf("SWEET EMMC: bdevsw_add failed\n");
++		return;
++	}
++	emmc_cmajor = cdevsw_add_with_bdev(-1, &sweet_emmc_cdevsw, emmc_bmajor);
++	if (emmc_cmajor < 0) {
++		printf("SWEET EMMC: cdevsw_add_with_bdev failed\n");
++		return;
++	}
++	devfs_make_node(makedev(emmc_bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "disk0");
++	devfs_make_node(makedev(emmc_cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rdisk0");
++	for (i = 0; i < emmc_num_slices; i++) {
++		int unit = (int)(i + 1u);
++		devfs_make_node(makedev(emmc_bmajor, unit), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
++		    "disk0s%d", unit);
++		devfs_make_node(makedev(emmc_cmajor, unit), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640,
++		    "rdisk0s%d", unit);
++	}
++	emmc_dev_registered = true;
++	printf("SWEET EMMC: registered /dev/disk0 + %u slices (bmajor=%d cmajor=%d)\n",
++	    emmc_num_slices, emmc_bmajor, emmc_cmajor);
 +}
 +
 +int
@@ -534,9 +885,13 @@ new file mode 100644
 +	const uint8_t *gpt_hdr = NULL;
 +	int pio_err;
 +	int adma_err;
++	uint64_t backup_lba = 0;
 +	uint64_t entry_lba = 0;
 +	uint32_t nent = 0;
 +	uint32_t esz = 0;
++	int rc = 0;
++
++	lck_mtx_lock(&sweet_emmc_lock);
 +
 +	if (gcc_base == 0) {
 +		gcc_base = ml_io_map(SDM660_GCC_SDCC1_PA, 0x1000u);
@@ -548,7 +903,8 @@ new file mode 100644
 +		cqhci_base = ml_io_map(SDM660_CQHCI1_PA, 0x1000u);
 +	}
 +	if (gcc_base == 0 || sdhc_base == 0 || cqhci_base == 0) {
-+		return ENXIO;
++		rc = ENXIO;
++		goto out;
 +	}
 +
 +	ahb = *(volatile uint32_t *)(gcc_base + GCC_SDCC1_AHB_CBCR);
@@ -570,21 +926,9 @@ new file mode 100644
 +	}
 +	if ((ahb & CBCR_CLK_OFF) != 0u) {
 +		printf("SWEET EMMC: SDCC1 clocks gated (ahb=0x%x apps=0x%x)\n", ahb, apps);
-+		return ENXIO;
++		rc = ENXIO;
++		goto out;
 +	}
-+
-+	printf("SWEET EMMC: gcc ahb=0x%x apps=0x%x cmd_rcg=0x%x cfg_rcg=0x%x\n",
-+	    ahb, apps,
-+	    *(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CMD_RCGR),
-+	    *(volatile uint32_t *)(gcc_base + GCC_SDCC1_APPS_CFG_RCGR));
-+	printf("SWEET EMMC: cap=0x%x pstate=0x%x hc=0x%x pwr=0x%x clk=0x%x hc2=0x%x\n",
-+	    sd_rd32(SDHCI_CAPABILITIES), sd_rd32(SDHCI_PRESENT_STATE),
-+	    sd_rd8(SDHCI_HOST_CONTROL), sd_rd8(SDHCI_POWER_CONTROL),
-+	    sd_rd16(SDHCI_CLOCK_CONTROL), sd_rd16(SDHCI_HOST_CONTROL2));
-+	printf("SWEET EMMC: vspec=0x%x ddr200=0x%x dllcfg=0x%x dllst=0x%x pwrctl=0x%x\n",
-+	    sd_rd32(MSM_CORE_VENDOR_SPEC), sd_rd32(MSM_CORE_DDR_200_CFG),
-+	    sd_rd32(MSM_CORE_DLL_CONFIG), sd_rd32(MSM_CORE_DLL_STATUS),
-+	    sd_rd32(MSM_CORE_PWRCTL_STATUS));
 +
 +	cqcfg = *(volatile uint32_t *)(cqhci_base + CQHCI_CQCFG);
 +	if (cqcfg & 1u) {
@@ -605,13 +949,14 @@ new file mode 100644
 +		uint32_t r1 = 0;
 +		if (sd_send_cmd(13u, EMMC_RCA << 16, 0x1au, &r1) != 0) {
 +			printf("SWEET EMMC: ABL-reuse CMD13 failed\n");
-+			return EIO;
++			rc = EIO;
++			goto out;
 +		}
-+		printf("SWEET EMMC: ABL-reuse CMD13 r1=0x%x (state=%u)\n", r1, (r1 >> 9) & 0xfu);
 +	} else {
 +		if (sd_legacy_init() != 0) {
 +			printf("SWEET EMMC: legacy init failed\n");
-+			return EIO;
++			rc = EIO;
++			goto out;
 +		}
 +	}
 +
@@ -627,21 +972,25 @@ new file mode 100644
 +		gpt_hdr = sec;
 +	} else {
 +		printf("SWEET EMMC: no valid GPT header read (pio=%d adma2=%d)\n", pio_err, adma_err);
-+		return (pio_err != 0 && adma_err != 0) ? EIO : ENXIO;
++		rc = (pio_err != 0 && adma_err != 0) ? EIO : ENXIO;
++		goto out;
 +	}
 +
 +	if (pio_err == 0 && adma_err == 0 && memcmp(sec, adma_sec, 512u) == 0) {
 +		printf("SWEET EMMC: 64-bit ADMA2 matches PIO OK\n");
 +	}
 +
++	memcpy(&backup_lba, gpt_hdr + 32u, 8u);
 +	memcpy(&entry_lba, gpt_hdr + 72u, 8u);
 +	memcpy(&nent, gpt_hdr + 80u, 4u);
 +	memcpy(&esz, gpt_hdr + 84u, 4u);
-+	printf("SWEET EMMC: GPT entries=%u size=%u lba=%llu\n", nent, esz, entry_lba);
++	emmc_total_lba = backup_lba + 1ull;
++	printf("SWEET EMMC: GPT entries=%u size=%u lba=%llu total_lba=0x%llx\n",
++	    nent, esz, entry_lba, emmc_total_lba);
 +
-+	if (esz == 128u && nent > 0u && nent <= 128u) {
++	if (esz == 128u && nent > 0u && nent <= EMMC_MAX_PARTS) {
 +		uint32_t sectors = (nent * 128u + 511u) / 512u;
-+		int found = 0;
++		uint32_t found = 0;
 +		uint32_t s;
 +		for (s = 0; s < sectors; s++) {
 +			uint32_t k;
@@ -656,42 +1005,97 @@ new file mode 100644
 +				const uint8_t *e = sec + k * 128u;
 +				uint64_t first = 0;
 +				uint64_t last = 0;
-+				char name[37];
 +				unsigned c;
 +				memcpy(&first, e + 32u, 8u);
 +				memcpy(&last, e + 40u, 8u);
 +				if (first == 0u && last == 0u) {
 +					continue;
 +				}
++				struct sweet_gpt_slice *sl = &emmc_slices[found];
++				sl->first_lba = first;
++				sl->last_lba = last;
 +				for (c = 0; c < 36u; c++) {
 +					uint16_t ch = (uint16_t)(e[56u + 2u * c] | (e[57u + 2u * c] << 8));
 +					if (ch == 0u || ch > 0x7fu) {
 +						break;
 +					}
-+					name[c] = (char)ch;
++					sl->name[c] = (char)ch;
 +				}
-+				name[c] = '\0';
++				sl->name[c] = '\0';
 +				found++;
-+				if (strcmp(name, "boot_a") == 0 || strcmp(name, "boot_b") == 0 ||
-+				    strcmp(name, "system_a") == 0 || strcmp(name, "userdata") == 0 ||
-+				    found <= 8) {
++				{
 +					uint64_t mib = ((last - first + 1ull) * 512ull) >> 20;
-+					printf("  GPT[%u]: %-16s lba=0x%llx..0x%llx (%llu MiB)\n",
-+					    s * 4u + k, name, first, last, mib);
++					printf("  disk0s%-2u %-16s lba=0x%llx..0x%llx (%llu MiB)\n",
++					    found, sl->name, first, last, mib);
 +				}
 +			}
 +		}
-+		sweet_emmc_parts = found;
-+		printf("SWEET EMMC: %d active GPT partitions\n", found);
++		emmc_num_slices = found;
++		sweet_emmc_parts = (int)found;
++		emmc_ready = (found > 0u);
++		printf("SWEET EMMC: %u active GPT partitions\n", found);
++		if (emmc_ready) {
++			sweet_emmc_register_devfs();
++		}
 +	}
 +
-+	return 0;
++out:
++	lck_mtx_unlock(&sweet_emmc_lock);
++	return rc;
 +}
 +
 +int
 +sweet_emmc_init(void)
 +{
++	static bool emmc_init_done;
++	int enable = 1;
++	if (emmc_init_done) {
++		return 0;
++	}
++	emmc_init_done = true;
++	(void)PE_parse_boot_argn("sweetemmc", &enable, sizeof(enable));
++	if (enable != 0) {
++		sweet_emmc_status = sweet_emmc_probe_now();
++	}
 +	return 0;
++}
++
++int
++sweet_emmc_rootdev(const char *rd_name, dev_t *dev)
++{
++	(void)sweet_emmc_init();
++	if (!emmc_ready || emmc_bmajor < 0 || dev == NULL || rd_name == NULL) {
++		return ENXIO;
++	}
++	if (strcmp(rd_name, "disk0") == 0) {
++		*dev = makedev(emmc_bmajor, 0);
++		return 0;
++	}
++	if (strncmp(rd_name, "disk0s", 6) == 0 && rd_name[6] != '\0') {
++		uint32_t unit = 0;
++		for (const char *c = rd_name + 6; *c != '\0'; c++) {
++			if (*c < '0' || *c > '9') {
++				return EINVAL;
++			}
++			unit = unit * 10u + (uint32_t)(*c - '0');
++		}
++		if (unit < 1u || unit > emmc_num_slices) {
++			return ENXIO;
++		}
++		*dev = makedev(emmc_bmajor, (int)unit);
++		return 0;
++	}
++	if (strcmp(rd_name, "emmcroot") == 0) {
++		char want[64] = "userdata";
++		(void)PE_parse_boot_argn("emmcroot", want, sizeof(want));
++		for (uint32_t i = 0; i < emmc_num_slices; i++) {
++			if (strcmp(emmc_slices[i].name, want) == 0) {
++				*dev = makedev(emmc_bmajor, (int)(i + 1u));
++				return 0;
++			}
++		}
++	}
++	return ENXIO;
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
@@ -714,3 +1118,32 @@ diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.c
  	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
  	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
  	fReal = real == 1 && sweet_i2c1_init() == 0;
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -784,6 +784,25 @@
+ 	}
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++//
++//	SWEET: root on a GPT partition of the internal eMMC (bsd/dev/sweet_emmc.c)
++//
++	if (strcmp(rdBootVar, "emmcroot") == 0 ||
++	    strcmp(rdBootVar, "disk0") == 0 || strncmp(rdBootVar, "disk0s", 6) == 0) {
++		extern int sweet_emmc_rootdev(const char *rd_name, dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int emmc_error = sweet_emmc_rootdev(rdBootVar, root);
++		if (emmc_error) {
++			panic("IOFindBSDRoot: SWEET eMMC root %s unavailable: %d", rdBootVar, emmc_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //
