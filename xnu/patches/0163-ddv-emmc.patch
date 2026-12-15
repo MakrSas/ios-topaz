@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,627 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -307,12 +307,14 @@ new file mode 100644
 +}
 +
 +static void
-+sd_test_adma2_read(const uint8_t pio_lba1[512])
++sd_read_block_adma2(uint32_t lba, uint8_t out[512])
 +{
-+	vm_offset_t dma_va = 0;
++	static vm_offset_t adma_va = 0;
++	static uint64_t adma_pa = 0;
++	vm_offset_t dma_va = adma_va;
++	uint64_t pa = adma_pa;
 +	uint32_t cap = sd_rd32(SDHCI_CAPABILITIES);
 +	ppnum_t pn;
-+	uint64_t pa;
 +	struct adma2_desc64 *desc;
 +	uint8_t *dbuf;
 +	uint64_t dbuf_pa;
@@ -323,22 +325,26 @@ new file mode 100644
 +
 +	if ((cap & (1u << 28)) == 0u) {
 +		printf("SWEET EMMC: 64-bit ADMA2 unsupported (cap=0x%x)\n", cap);
-+		return;
++		return ENXIO;
 +	}
-+	if (kmem_alloc_contig(kernel_map, &dma_va, PAGE_SIZE, PAGE_MASK, 0, 0,
-+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-+		return;
++	if (dma_va == 0) {
++		if (kmem_alloc_contig(kernel_map, &dma_va, PAGE_SIZE, PAGE_MASK, 0, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			return ENOMEM;
++		}
++		pn = pmap_find_phys(kernel_pmap, (addr64_t)dma_va);
++		if (!pn) {
++			return ENOMEM;
++		}
++		pa = ptoa_64(pn);
++		adma_va = dma_va;
++		adma_pa = pa;
 +	}
-+	pn = pmap_find_phys(kernel_pmap, (addr64_t)dma_va);
-+	if (!pn) {
-+		return;
-+	}
-+	pa = ptoa_64(pn);
 +	desc = (struct adma2_desc64 *)(void *)dma_va;
 +	dbuf = (uint8_t *)(dma_va + 0x100u);
 +	dbuf_pa = pa + 0x100u;
 +
-+	desc->attr = 0x0023u;
++	desc->attr = 0x0026u;   /* TRAN | INT | END */
 +	desc->len = 512u;
 +	desc->addr_lo = (uint32_t)dbuf_pa;
 +	desc->addr_hi = (uint32_t)(dbuf_pa >> 32);
@@ -355,7 +361,7 @@ new file mode 100644
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
 +	sd_wr16(SDHCI_BLOCK_SIZE, 0x7200u);
 +	sd_wr16(SDHCI_BLOCK_COUNT, 1u);
-+	sd_wr32(SDHCI_ARGUMENT, 1u);
++	sd_wr32(SDHCI_ARGUMENT, lba);
 +	sd_wr16(SDHCI_TRANSFER_MODE, 0x0013u);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	sd_wr16(SDHCI_COMMAND, (uint16_t)((17u << 8) | 0x3au));
@@ -365,11 +371,13 @@ new file mode 100644
 +	sd_wr16(SDHCI_HOST_CONTROL2, old_hc2);
 +
 +	flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
-+	if (err == 0 && memcmp(dbuf, pio_lba1, 512u) == 0) {
-+		printf("SWEET EMMC: 64-bit ADMA2 DMA verified at PA 0x%llx\n", pa);
-+	} else {
-+		printf("SWEET EMMC: 64-bit ADMA2 failed (err=%d st=0x%x PA=0x%llx)\n", err, st, pa);
++	if (err != 0) {
++		printf("SWEET EMMC: ADMA2(LBA %u) err=%d st=0x%x pstate=0x%x\n",
++		    lba, err, st, sd_rd32(SDHCI_PRESENT_STATE));
++		return EIO;
 +	}
++	memcpy(out, dbuf, 512u);
++	return 0;
 +}
 +
 +static void
@@ -568,7 +576,7 @@ new file mode 100644
 +		}
 +	}
 +
-+	if (sd_read_block_pio(1u, sec) != 0) {
++	if (sd_read_block_adma2(1u, sec) != 0 && sd_read_block_pio(1u, sec) != 0) {
 +		return EIO;
 +	}
 +	if (memcmp(sec, "EFI PART", 8u) != 0) {
@@ -587,7 +595,8 @@ new file mode 100644
 +		uint32_t s;
 +		for (s = 0; s < sectors; s++) {
 +			uint32_t k;
-+			if (sd_read_block_pio((uint32_t)(entry_lba + s), sec) != 0) {
++			if (sd_read_block_adma2((uint32_t)(entry_lba + s), sec) != 0 &&
++			    sd_read_block_pio((uint32_t)(entry_lba + s), sec) != 0) {
 +				break;
 +			}
 +			for (k = 0; k < 4u && (s * 4u + k) < nent; k++) {
@@ -623,9 +632,6 @@ new file mode 100644
 +		printf("SWEET EMMC: %d active GPT partitions\n", found);
 +	}
 +
-+	if (sd_read_block_pio(1u, sec) == 0) {
-+		sd_test_adma2_read(sec);
-+	}
 +	return 0;
 +}
 +
