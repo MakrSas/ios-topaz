@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,627 @@
+@@ -0,0 +1,638 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -467,12 +467,23 @@ new file mode 100644
 +		printf("SWEET EMMC: CMD1 busy timeout ocr=0x%x\n", r1);
 +		return EIO;
 +	}
-+	(void)sd_send_cmd(2u, 0u, 0x01u, &r1);
-+	if (sd_send_cmd(3u, EMMC_RCA << 16, 0x1au, &r1) != 0) {
-+		return EIO;
++	for (i = 0; i < 3u; i++) {
++		if (sd_send_cmd(2u, 0u, 0x01u, &r1) == 0) {
++			break;
++		}
++		delay(2000);
 +	}
-+	if (sd_send_cmd(7u, EMMC_RCA << 16, 0x1bu, &r1) != 0) {
-+		return EIO;
++	for (i = 0; i < 3u; i++) {
++		if (sd_send_cmd(3u, EMMC_RCA << 16, 0x1au, &r1) == 0) {
++			break;
++		}
++		delay(2000);
++	}
++	for (i = 0; i < 3u; i++) {
++		if (sd_send_cmd(7u, EMMC_RCA << 16, 0x1bu, &r1) == 0) {
++			break;
++		}
++		delay(2000);
 +	}
 +	(void)sd_wait_clear(PRESENT_DAT_INHIBIT, 50000u);
 +	if (sweet_emmc_bus_width == 8) {
@@ -576,7 +587,7 @@ new file mode 100644
 +		}
 +	}
 +
-+	if (sd_read_block_adma2(1u, sec) != 0 && sd_read_block_pio(1u, sec) != 0) {
++	if (sd_read_block_pio(1u, sec) != 0 && sd_read_block_adma2(1u, sec) != 0) {
 +		return EIO;
 +	}
 +	if (memcmp(sec, "EFI PART", 8u) != 0) {
@@ -595,8 +606,8 @@ new file mode 100644
 +		uint32_t s;
 +		for (s = 0; s < sectors; s++) {
 +			uint32_t k;
-+			if (sd_read_block_adma2((uint32_t)(entry_lba + s), sec) != 0 &&
-+			    sd_read_block_pio((uint32_t)(entry_lba + s), sec) != 0) {
++			if (sd_read_block_pio((uint32_t)(entry_lba + s), sec) != 0 &&
++			    sd_read_block_adma2((uint32_t)(entry_lba + s), sec) != 0) {
 +				break;
 +			}
 +			for (k = 0; k < 4u && (s * 4u + k) < nent; k++) {
