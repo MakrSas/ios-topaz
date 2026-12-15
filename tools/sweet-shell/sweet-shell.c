@@ -482,6 +482,115 @@ static void cmd_emmc(int cfd, const char *arg)
 	fd_puts(cfd, " (0=ok)\n");
 }
 
+static void cmd_gpt(int cfd, const char *arg)
+{
+	while (*arg == ' ') arg++;
+	int do_probe = (scmp(arg, "probe") == 0);
+
+	int fd = sys_open("/dev/rdisk0", O_RDONLY, 0);
+	if (fd < 0) {
+		fd_puts(cfd, "gpt: open /dev/rdisk0 failed (err=");
+		fd_putu64(cfd, (uint64_t)(-fd));
+		fd_puts(cfd, ")\n");
+		return;
+	}
+
+	uint8_t sec[512];
+	/* Skip LBA 0 (protective MBR), read LBA 1 (GPT header) */
+	if (sys_read(fd, sec, 512) != 512 || sys_read(fd, sec, 512) != 512) {
+		fd_puts(cfd, "gpt: short read on LBA 0..1\n");
+		sys_close(fd);
+		return;
+	}
+	if (sec[0]!='E'||sec[1]!='F'||sec[2]!='I'||sec[3]!=' '||
+	    sec[4]!='P'||sec[5]!='A'||sec[6]!='R'||sec[7]!='T') {
+		fd_puts(cfd, "gpt: invalid EFI PART signature\n");
+		sys_close(fd);
+		return;
+	}
+
+	uint64_t entry_lba = 0;
+	uint32_t nent = 0, esz = 0;
+	memcpy(&entry_lba, sec + 72, 8);
+	memcpy(&nent, sec + 80, 4);
+	memcpy(&esz, sec + 84, 4);
+
+	if (esz != 128 || nent == 0 || nent > 128 || entry_lba < 2) {
+		fd_puts(cfd, "gpt: unexpected header geometry\n");
+		sys_close(fd);
+		return;
+	}
+
+	/* Advance sequentially to entry_lba */
+	for (uint64_t lba = 2; lba < entry_lba; lba++) {
+		if (sys_read(fd, sec, 512) != 512) {
+			sys_close(fd);
+			return;
+		}
+	}
+
+	uint32_t sectors = (nent * 128u + 511u) / 512u;
+	uint32_t unit = 0;
+	for (uint32_t sp = 0; sp < sectors; sp++) {
+		if (sys_read(fd, sec, 512) != 512) break;
+		for (uint32_t k = 0; k < 4u && (sp * 4u + k) < nent; k++) {
+			const uint8_t *e = sec + k * 128u;
+			uint64_t first = 0, last = 0;
+			memcpy(&first, e + 32, 8);
+			memcpy(&last, e + 40, 8);
+			if (first == 0 && last == 0) continue;
+			unit++;
+
+			char name[40];
+			unsigned c = 0;
+			for (; c < 36u; c++) {
+				uint16_t ch = (uint16_t)(e[56u + 2u * c] | (e[57u + 2u * c] << 8));
+				if (ch == 0 || ch > 0x7fu) break;
+				name[c] = (char)ch;
+			}
+			name[c] = '\0';
+
+			uint64_t mib = ((last - first + 1ull) * 512ull) >> 20;
+			fd_puts(cfd, "disk0s"); fd_putu64(cfd, unit);
+			fd_puts(cfd, "\t"); fd_puts(cfd, name);
+			fd_puts(cfd, "\t"); fd_putu64(cfd, mib); fd_puts(cfd, " MiB");
+
+			if (do_probe && mib >= 1) {
+				char pdev[32];
+				const char *pfx = "/dev/rdisk0s";
+				size_t pi = 0;
+				while (pfx[pi]) { pdev[pi] = pfx[pi]; pi++; }
+				if (unit >= 10) pdev[pi++] = (char)('0' + (unit / 10));
+				pdev[pi++] = (char)('0' + (unit % 10));
+				pdev[pi] = '\0';
+
+				int pfd = sys_open(pdev, O_RDONLY, 0);
+				if (pfd >= 0) {
+					uint8_t sb[512];
+					if (sys_read(pfd, sb, 512) == 512) {
+						if (sb[0]=='A'&&sb[1]=='N'&&sb[2]=='D'&&sb[3]=='R'&&
+						    sb[4]=='O'&&sb[5]=='I'&&sb[6]=='D'&&sb[7]=='!') {
+							fd_puts(cfd, " [ANDROID!]");
+						}
+					}
+					/* Skip LBA 1, read LBA 2 (offset 0x400) */
+					if (sys_read(pfd, sb, 512) == 512 && sys_read(pfd, sb, 512) == 512) {
+						if ((sb[0]=='H' && (sb[1]=='+' || sb[1]=='X')) ||
+						    (sb[0]=='B' && sb[1]=='D')) {
+							fd_puts(cfd, " [HFS+]");
+						} else if (sb[0x38] == 0x53 && sb[0x39] == 0xEF) {
+							fd_puts(cfd, " [ext4]");
+						}
+					}
+					sys_close(pfd);
+				}
+			}
+			fd_puts(cfd, "\n");
+		}
+	}
+	sys_close(fd);
+}
+
 static void cmd_hd(int cfd, const char *arg)
 {
 	char path[128];
@@ -631,6 +740,8 @@ static void handle_client(int cfd, int con_fd)
 			cmd_uptime(cfd);
 		} else if (scmp(line, "reboot") == 0) {
 			cmd_reboot(cfd);
+		} else if (scmp(line, "gpt") == 0 || sncmp(line, "gpt ", 4) == 0) {
+			cmd_gpt(cfd, line + 3);
 		} else if (sncmp(line, "emmc", 4) == 0) {
 			cmd_emmc(cfd, line+4);
 		} else if (scmp(line, "dmesg") == 0) {
