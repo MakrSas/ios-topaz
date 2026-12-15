@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,1148 @@
+@@ -0,0 +1,1150 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT block/char driver for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -679,8 +679,10 @@ new file mode 100644
 +
 +	buf_setresid(bp, count);
 +	if (!(buf_flags(bp) & B_READ)) {
-+		error = EROFS;
-+		goto done_io;
++		/* Fake write success for RO bring-up (allows HFS journal init in buffer cache) */
++		buf_setresid(bp, 0);
++		buf_biodone(bp);
++		return;
 +	}
 +	if (!se_get_slice(minor(buf_device(bp)), &first_lba, &slice_blocks)) {
 +		error = ENXIO;
