@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,638 @@
+@@ -0,0 +1,690 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -246,6 +246,58 @@ new file mode 100644
 +	if (resp0) {
 +		*resp0 = sd_rd32(SDHCI_RESPONSE0);
 +	}
++	return 0;
++}
++
++static int
++sd_read_block_sdma(uint32_t lba, uint8_t out[512])
++{
++	static vm_offset_t sdma_va = 0;
++	static uint64_t sdma_pa = 0;
++	vm_offset_t va = sdma_va;
++	uint64_t pa = sdma_pa;
++	ppnum_t pn;
++	uint8_t old_hc;
++	uint16_t old_hc2;
++	uint32_t st = 0;
++	int err;
++
++	if (va == 0) {
++		if (kmem_alloc_contig(kernel_map, &va, PAGE_SIZE, PAGE_MASK, 0, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			return ENOMEM;
++		}
++		pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
++		if (!pn) {
++			return ENOMEM;
++		}
++		pa = ptoa_64(pn);
++		sdma_va = va;
++		sdma_pa = pa;
++	}
++	old_hc = sd_rd8(SDHCI_HOST_CONTROL);
++	old_hc2 = sd_rd16(SDHCI_HOST_CONTROL2);
++	sd_wr8(SDHCI_HOST_CONTROL, (uint8_t)(old_hc & ~0x18u));   /* DMASEL=0: SDMA */
++	sd_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(old_hc2 | 0x2000u));
++	sd_wr32(SDHCI_ADMA_ADDRESS, (uint32_t)pa);               /* 0x58 = SDMA sys addr */
++	sd_wr32(SDHCI_ADMA_ADDRESS_HI, (uint32_t)(pa >> 32));
++	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
++	sd_wr16(SDHCI_BLOCK_SIZE, 0x7200u);
++	sd_wr16(SDHCI_BLOCK_COUNT, 1u);
++	sd_wr32(SDHCI_ARGUMENT, lba);
++	sd_wr16(SDHCI_TRANSFER_MODE, 0x0011u);                   /* DMA en + read */
++	__asm__ volatile("dsb sy" ::: "memory");
++	sd_wr16(SDHCI_COMMAND, (uint16_t)((17u << 8) | 0x3au));
++	err = sd_wait_int(INT_CMD_COMPLETE | INT_XFER_COMPLETE, 100000u, &st);
++	sd_wr8(SDHCI_HOST_CONTROL, old_hc);
++	sd_wr16(SDHCI_HOST_CONTROL2, old_hc2);
++	flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
++	if (err != 0) {
++		printf("SWEET EMMC: SDMA(LBA %u) err=%d st=0x%x pstate=0x%x\n",
++		    lba, err, st, sd_rd32(SDHCI_PRESENT_STATE));
++		return EIO;
++	}
++	memcpy(out, (void *)(uintptr_t)va, 512u);
 +	return 0;
 +}
 +
@@ -587,7 +639,7 @@ new file mode 100644
 +		}
 +	}
 +
-+	if (sd_read_block_pio(1u, sec) != 0 && sd_read_block_adma2(1u, sec) != 0) {
++	if (sd_read_block_sdma(1u, sec) != 0 && sd_read_block_pio(1u, sec) != 0) {
 +		return EIO;
 +	}
 +	if (memcmp(sec, "EFI PART", 8u) != 0) {
@@ -606,8 +658,8 @@ new file mode 100644
 +		uint32_t s;
 +		for (s = 0; s < sectors; s++) {
 +			uint32_t k;
-+			if (sd_read_block_pio((uint32_t)(entry_lba + s), sec) != 0 &&
-+			    sd_read_block_adma2((uint32_t)(entry_lba + s), sec) != 0) {
++			if (sd_read_block_sdma((uint32_t)(entry_lba + s), sec) != 0 &&
++			    sd_read_block_pio((uint32_t)(entry_lba + s), sec) != 0) {
 +				break;
 +			}
 +			for (k = 0; k < 4u && (s * 4u + k) < nent; k++) {
