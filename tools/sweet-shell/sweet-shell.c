@@ -13,6 +13,7 @@
 #define SYS_bind            104
 #define SYS_setsockopt      105
 #define SYS_listen          106
+#define SYS_lseek           199
 #define SYS_sysctl          202
 #define SYS_stat64          338
 #define SYS_getdirentries64 344
@@ -298,22 +299,40 @@ static void cmd_stat(int cfd, const char *path)
 	fd_puts(cfd, "\n");
 }
 
+static int sysctl_name2oid(const char *name, int *oid, uint32_t *oid_len)
+{
+	int q[2] = { 0, 3 }; /* CTL_UNSPEC, name2oid */
+	size_t bytes = (*oid_len) * sizeof(int);
+	int rc = sys_sysctl(q, 2, oid, &bytes, (void *)name, slen(name));
+	if (rc < 0) return rc;
+	*oid_len = (uint32_t)(bytes / sizeof(int));
+	return 0;
+}
+
 static void cmd_sysctl(int cfd, const char *arg)
 {
-	/* Parse "a.b" numeric MIB (e.g. "1.4" for kern.version, "6.24" for hw.memsize) */
-	int mib[4];
-	uint32_t n = 8;
-	const char *p = arg;
-	while (*p && n < 4) {
-		mib[n++] = (int)parse_u64(p);
-		while (*p && *p != '.') p++;
-		if (*p == '.') p++;
-	}
-	if (n == 0) {
-		fd_puts(cfd, "usage: sysctl <a.b>  (e.g. 1.1=ostype 1.2=osrel 1.4=version 6.3=ncpu 6.24=memsize)\n");
+	while (*arg == ' ') arg++;
+	if (!*arg) {
+		fd_puts(cfd, "usage: sysctl <name|a.b>  (e.g. kern.bootargs, 1.4, 6.24)\n");
 		return;
 	}
-	uint8_t buf[256];
+	int mib[8];
+	uint32_t n = 0;
+	if (*arg >= '0' && *arg <= '9') {
+		const char *p = arg;
+		while (*p && n < 8) {
+			mib[n++] = (int)parse_u64(p);
+			while (*p && *p != '.') p++;
+			if (*p == '.') p++;
+		}
+	} else {
+		n = 8;
+		if (sysctl_name2oid(arg, mib, &n) < 0) {
+			fd_puts(cfd, "sysctl: unknown OID\n");
+			return;
+		}
+	}
+	uint8_t buf[512];
 	size_t len = sizeof(buf) - 1;
 	memset(buf, 0, sizeof(buf));
 	int rc = sys_sysctl(mib, n, buf, &len, NULL, 0);
@@ -329,16 +348,6 @@ static void cmd_sysctl(int cfd, const char *arg)
 		buf[len] = 0;
 		fd_puts(cfd, (char *)buf); fd_puts(cfd, "\n");
 	}
-}
-
-static int sysctl_name2oid(const char *name, int *oid, uint32_t *oid_len)
-{
-	int q[2] = { 0, 3 }; /* CTL_UNSPEC, name2oid */
-	size_t bytes = (*oid_len) * sizeof(int);
-	int rc = sys_sysctl(q, 2, oid, &bytes, (void *)name, slen(name));
-	if (rc < 0) return rc;
-	*oid_len = (uint32_t)(bytes / sizeof(int));
-	return 0;
 }
 
 static void cmd_cpufreq(int cfd, const char *arg)
@@ -465,6 +474,83 @@ static void cmd_emmc(int cfd, const char *arg)
 	fd_puts(cfd, " (0=ok)\n");
 }
 
+static void cmd_hd(int cfd, const char *arg)
+{
+	char path[128];
+	const char *sp = arg;
+	while (*sp == ' ') sp++;
+	if (!*sp) {
+		fd_puts(cfd, "usage: hd <path> [len] [off]\n");
+		return;
+	}
+	size_t pi = 0;
+	while (*sp && *sp != ' ' && pi + 1 < sizeof(path)) path[pi++] = *sp++;
+	path[pi] = '\0';
+
+	while (*sp == ' ') sp++;
+	uint64_t req_len = *sp ? parse_u64(sp) : 256;
+	if (req_len == 0) req_len = 256;
+	if (req_len > 2048) req_len = 2048;
+
+	while (*sp && *sp != ' ') sp++;
+	while (*sp == ' ') sp++;
+	uint64_t off = *sp ? parse_u64(sp) : 0;
+
+	int fd = sys_open(path, O_RDONLY, 0);
+	if (fd < 0) {
+		fd_puts(cfd, "hd: open failed (err="); fd_putu64(cfd, (uint64_t)(-fd)); fd_puts(cfd, ")\n");
+		return;
+	}
+	if (off > 0) {
+		long lrc = syscall6(SYS_lseek, fd, (long)off, 0, 0, 0, 0);
+		if (lrc < 0) {
+			fd_puts(cfd, "hd: lseek failed (err="); fd_putu64(cfd, (uint64_t)(-lrc)); fd_puts(cfd, ")\n");
+			sys_close(fd);
+			return;
+		}
+	}
+	uint8_t buf[2048];
+	long n = sys_read(fd, buf, (size_t)req_len);
+	sys_close(fd);
+	if (n <= 0) {
+		fd_puts(cfd, "hd: read returned "); fd_putu64(cfd, (uint64_t)(n < 0 ? -n : 0)); fd_puts(cfd, "\n");
+		return;
+	}
+	for (long row = 0; row < n; row += 16) {
+		fd_puthex(cfd, off + (uint64_t)row, 8);
+		fd_puts(cfd, ": ");
+		for (long col = 0; col < 16; col++) {
+			if (row + col < n) {
+				fd_puthex(cfd, buf[row + col], 2);
+				fd_puts(cfd, " ");
+			} else {
+				fd_puts(cfd, "   ");
+			}
+		}
+		fd_puts(cfd, " |");
+		for (long col = 0; col < 16 && row + col < n; col++) {
+			uint8_t c = buf[row + col];
+			char outc = (c >= 0x20 && c <= 0x7e) ? (char)c : '.';
+			sys_write(cfd, &outc, 1);
+		}
+		fd_puts(cfd, "|\n");
+	}
+}
+
+static void cmd_uptime(int cfd)
+{
+	int mib[2] = { CTL_KERN, 21 }; /* KERN_BOOTTIME */
+	struct xnu_timeval bt = { 0, 0, 0 };
+	size_t len = sizeof(bt);
+	uint64_t now_us = xnu_now_us();
+	uint64_t sec = now_us / 1000000ULL;
+	if (sys_sysctl(mib, 2, &bt, &len, NULL, 0) == 0 && bt.tv_sec > 0) {
+		uint64_t bt_us = (uint64_t)bt.tv_sec * 1000000ULL + (uint64_t)bt.tv_usec;
+		if (now_us >= bt_us) sec = (now_us - bt_us) / 1000000ULL;
+	}
+	fd_puts(cfd, "uptime: "); fd_putu64(cfd, sec); fd_puts(cfd, "s\n");
+}
+
 static void cmd_reboot(int cfd)
 {
 	fd_puts(cfd, "reboot: issuing reboot(2)...\n");
@@ -504,9 +590,12 @@ static void handle_client(int cfd, int con_fd)
 				"  cpufreq [0|1|2]  - get/set SDM660 cpufreq mode (0=off, 1=dyn, 2=max)\n"
 				"  bench            - run 100M-iter CPU benchmark (gettimeofday)\n"
 				"  dmesg            - dump kernel message buffer (kern.msgbuf)\n"
-				"  emmc [mode] [w]  - run eMMC probe (mode 0|1, width 1|8)\n""  reg <off> [val]  - read/write SDHC1 (0..fff) or GCC (1000..1fff)\n"
-				"  reboot           - reboot the device (reboot(2))\n"
-				"  sysctl <a.b>     - query numeric MIB (1.4=version, 6.3=ncpu, 6.24=memsize)\n"
+				"  hd <path> [n] [off] - hex dump file or device node (default 256B @ 0)\n"
+				"  emmc [m] [w] [clr]  - run eMMC probe (mode 0|1, width 1|8, vspec_clr)\n"
+				"  reg <off> [val]     - read/write SDHC1 (0..fff) or GCC (1000..1fff)\n"
+				"  uptime              - show seconds since boot\n"
+				"  reboot              - reboot the device (reboot(2))\n"
+				"  sysctl <name|a.b>   - query named OID or numeric MIB (e.g. kern.bootargs)\n"
 				"  mem <hex> [n]    - dump n 32-bit words at virtual address\n"
 				"  exit             - close session (PID 1 stays alive)\n");
 		} else if (scmp(line, "fastfetch") == 0 || scmp(line, "neofetch") == 0) {
@@ -527,6 +616,10 @@ static void handle_client(int cfd, int con_fd)
 			cmd_stat(cfd, line + 5);
 		} else if (sncmp(line, "reg", 3) == 0) {
 			cmd_reg(cfd, line+3);
+		} else if (sncmp(line, "hd ", 3) == 0) {
+			cmd_hd(cfd, line + 3);
+		} else if (scmp(line, "uptime") == 0) {
+			cmd_uptime(cfd);
 		} else if (scmp(line, "reboot") == 0) {
 			cmd_reboot(cfd);
 		} else if (sncmp(line, "emmc", 4) == 0) {
