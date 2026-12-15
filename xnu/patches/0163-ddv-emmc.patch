@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,1084 @@
+@@ -0,0 +1,1086 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT block/char driver for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
