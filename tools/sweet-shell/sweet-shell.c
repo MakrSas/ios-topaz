@@ -465,6 +465,13 @@ static void cmd_emmc(int cfd, const char *arg)
 	fd_puts(cfd, " (0=ok)\n");
 }
 
+static void cmd_reboot(int cfd)
+{
+	fd_puts(cfd, "reboot: issuing reboot(2)...\n");
+	(void)syscall6(55, 0, 0, 0, 0, 0, 0);   /* SYS_reboot, RB_AUTOBOOT */
+	for (;;) { }
+}
+
 static void handle_client(int cfd, int con_fd)
 {
 	char line[256];
@@ -498,6 +505,7 @@ static void handle_client(int cfd, int con_fd)
 				"  bench            - run 100M-iter CPU benchmark (gettimeofday)\n"
 				"  dmesg            - dump kernel message buffer (kern.msgbuf)\n"
 				"  emmc [mode] [w]  - run eMMC probe (mode 0|1, width 1|8)\n""  reg <off> [val]  - read/write SDHC1 (0..fff) or GCC (1000..1fff)\n"
+				"  reboot           - reboot the device (reboot(2))\n"
 				"  sysctl <a.b>     - query numeric MIB (1.4=version, 6.3=ncpu, 6.24=memsize)\n"
 				"  mem <hex> [n]    - dump n 32-bit words at virtual address\n"
 				"  exit             - close session (PID 1 stays alive)\n");
@@ -519,6 +527,8 @@ static void handle_client(int cfd, int con_fd)
 			cmd_stat(cfd, line + 5);
 		} else if (sncmp(line, "reg", 3) == 0) {
 			cmd_reg(cfd, line+3);
+		} else if (scmp(line, "reboot") == 0) {
+			cmd_reboot(cfd);
 		} else if (sncmp(line, "emmc", 4) == 0) {
 			cmd_emmc(cfd, line+4);
 		} else if (scmp(line, "dmesg") == 0) {

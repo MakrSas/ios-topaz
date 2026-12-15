@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,706 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -277,8 +277,10 @@ new file mode 100644
 +	}
 +	old_hc = sd_rd8(SDHCI_HOST_CONTROL);
 +	old_hc2 = sd_rd16(SDHCI_HOST_CONTROL2);
++	flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
 +	sd_wr8(SDHCI_HOST_CONTROL, (uint8_t)(old_hc & ~0x18u));   /* DMASEL=0: SDMA */
-+	sd_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(old_hc2 | 0x2000u));
++	sd_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(old_hc2 | 0x3000u)); /* V4_MODE | 64BIT_ADDR */
++	sd_wr32(0x00u, (uint32_t)pa);
 +	sd_wr32(SDHCI_ADMA_ADDRESS, (uint32_t)pa);               /* 0x58 = SDMA sys addr */
 +	sd_wr32(SDHCI_ADMA_ADDRESS_HI, (uint32_t)(pa >> 32));
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
@@ -330,13 +332,19 @@ new file mode 100644
 +		    lba, err, st, sd_rd32(SDHCI_PRESENT_STATE));
 +		return err;
 +	}
-+	/* Gate every word on Buffer-Read-Enable so a shallow FIFO drains fully. */
++	/* Gate every word on BUFFER_READ_ENABLE (bit 11 = 0x800). */
 +	for (i = 0; i < 128u; i++) {
-+		for (t = 0; t < 100000u; t++) {
-+			if (sd_rd32(SDHCI_PRESENT_STATE) & (1u << 7)) {
++		for (t = 0; t < 200000u; t++) {
++			if (sd_rd32(SDHCI_PRESENT_STATE) & (1u << 11)) {
 +				break;
 +			}
 +			delay(1);
++		}
++		if (t == 200000u) {
++			printf("SWEET EMMC: CMD17(LBA %u) fifo timeout at word %u pstate=0x%x\n",
++			    lba, i, sd_rd32(SDHCI_PRESENT_STATE));
++			sd_sw_reset(0x06u);
++			return ETIMEDOUT;
 +		}
 +		w = sd_rd32(SDHCI_BUFFER);
 +		memcpy(buf + i * 4u, &w, 4u);
@@ -396,7 +404,7 @@ new file mode 100644
 +	dbuf = (uint8_t *)(dma_va + 0x100u);
 +	dbuf_pa = pa + 0x100u;
 +
-+	desc->attr = 0x0026u;   /* TRAN | INT | END */
++	desc->attr = 0x0027u;   /* TRAN | INT | END | VALID */
 +	desc->len = 512u;
 +	desc->addr_lo = (uint32_t)dbuf_pa;
 +	desc->addr_hi = (uint32_t)(dbuf_pa >> 32);
@@ -407,7 +415,7 @@ new file mode 100644
 +	old_hc2 = sd_rd16(SDHCI_HOST_CONTROL2);
 +
 +	sd_wr8(SDHCI_HOST_CONTROL, (uint8_t)((old_hc & ~0x18u) | 0x18u));
-+	sd_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(old_hc2 | 0x2000u));
++	sd_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(old_hc2 | 0x3000u));
 +	sd_wr32(SDHCI_ADMA_ADDRESS, (uint32_t)pa);
 +	sd_wr32(SDHCI_ADMA_ADDRESS_HI, (uint32_t)(pa >> 32));
 +	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
@@ -424,8 +432,8 @@ new file mode 100644
 +
 +	flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
 +	if (err != 0) {
-+		printf("SWEET EMMC: ADMA2(LBA %u) err=%d st=0x%x pstate=0x%x\n",
-+		    lba, err, st, sd_rd32(SDHCI_PRESENT_STATE));
++		printf("SWEET EMMC: ADMA2(LBA %u) err=%d st=0x%x aerr=0x%x pstate=0x%x\n",
++		    lba, err, st, sd_rd8(0x54u), sd_rd32(SDHCI_PRESENT_STATE));
 +		return EIO;
 +	}
 +	memcpy(out, dbuf, 512u);
@@ -563,6 +571,7 @@ new file mode 100644
 +	uint32_t cqcfg;
 +	uint32_t i;
 +	uint8_t sec[512];
++	uint8_t dma_sec[512];
 +	uint64_t entry_lba = 0;
 +	uint32_t nent = 0;
 +	uint32_t esz = 0;
@@ -639,12 +648,20 @@ new file mode 100644
 +		}
 +	}
 +
-+	if (sd_read_block_sdma(1u, sec) != 0 && sd_read_block_pio(1u, sec) != 0) {
++	if (sd_read_block_pio(1u, sec) != 0) {
 +		return EIO;
 +	}
 +	if (memcmp(sec, "EFI PART", 8u) != 0) {
 +		printf("SWEET EMMC: no GPT signature at LBA 1\n");
 +		return ENXIO;
++	}
++	memset(dma_sec, 0, sizeof(dma_sec));
++	if (sd_read_block_adma2(1u, dma_sec) == 0 && memcmp(sec, dma_sec, 512u) == 0) {
++		printf("SWEET EMMC: 64-bit ADMA2 verify OK\n");
++	}
++	memset(dma_sec, 0, sizeof(dma_sec));
++	if (sd_read_block_sdma(1u, dma_sec) == 0 && memcmp(sec, dma_sec, 512u) == 0) {
++		printf("SWEET EMMC: SDMA verify OK\n");
 +	}
 +
 +	memcpy(&entry_lba, sec + 72u, 8u);
@@ -658,8 +675,7 @@ new file mode 100644
 +		uint32_t s;
 +		for (s = 0; s < sectors; s++) {
 +			uint32_t k;
-+			if (sd_read_block_sdma((uint32_t)(entry_lba + s), sec) != 0 &&
-+			    sd_read_block_pio((uint32_t)(entry_lba + s), sec) != 0) {
++			if (sd_read_block_pio((uint32_t)(entry_lba + s), sec) != 0) {
 +				break;
 +			}
 +			for (k = 0; k < 4u && (s * 4u + k) < nent; k++) {
