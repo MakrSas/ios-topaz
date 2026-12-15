@@ -2,13 +2,13 @@
 set -euo pipefail
 
 [[ "${MACHINE_CONFIG:-}" == SWEET ]] || exit 0
-[[ -f bsd/dev/arm64/conf.c && -f bsd/kern/bsd_init.c ]] || exit 1
+[[ -f bsd/dev/arm/conf.c && -f bsd/kern/bsd_init.c ]] || exit 1
 
 python3 - << 'PY'
 from pathlib import Path
 
 # 1. Add 4 spare NO_BDEVICE slots to bdevsw[] so md0 + disk0 coexist
-conf_path = Path('bsd/dev/arm64/conf.c')
+conf_path = Path('bsd/dev/arm/conf.c')
 conf = conf_path.read_text()
 if '/* SWEET_EMMC_SLOTS */' not in conf:
     idx = conf.index('struct bdevsw')
