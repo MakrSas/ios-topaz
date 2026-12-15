@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,1086 @@
+@@ -0,0 +1,1141 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT block/char driver for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -805,7 +805,62 @@ new file mode 100644
 +static int
 +sweet_emmc_read(dev_t dev, struct uio *uio, __unused int ioflag)
 +{
-+	return physio(sweet_emmc_strategy, NULL, dev, B_READ, minphys, uio, 512);
++	uint64_t first_lba = 0;
++	uint64_t slice_blocks = 0;
++	uint64_t off;
++	uint32_t count;
++	uint32_t done = 0;
++	int error = 0;
++
++	if (!se_get_slice(minor(dev), &first_lba, &slice_blocks)) {
++		return ENXIO;
++	}
++
++	off = (uint64_t)uio->uio_offset;
++	if (uio->uio_resid <= 0) {
++		return 0;
++	}
++	count = (uint32_t)uio->uio_resid;
++
++	if (off >= slice_blocks * 512ull) {
++		return 0;
++	}
++	if (off + count > slice_blocks * 512ull) {
++		count = (uint32_t)(slice_blocks * 512ull - off);
++	}
++
++	lck_mtx_lock(&sweet_emmc_lock);
++	while (done < count) {
++		uint64_t pos = off + (uint64_t)done;
++		uint64_t rel_lba = pos / 512ull;
++		uint32_t skip = (uint32_t)(pos % 512ull);
++		uint32_t rem_bytes = count - done;
++		uint32_t nblocks = (skip + rem_bytes + 511u) / 512u;
++		uint32_t avail;
++		uint32_t chunk;
++
++		if (nblocks > DMA_MAX_BLOCKS) {
++			nblocks = DMA_MAX_BLOCKS;
++		}
++		if (nblocks == 0u) {
++			nblocks = 1u;
++		}
++		error = sd_read_blocks_adma2((uint32_t)(first_lba + rel_lba), nblocks);
++		if (error != 0) {
++			break;
++		}
++		avail = nblocks * 512u - skip;
++		chunk = (rem_bytes < avail) ? rem_bytes : avail;
++		
++		error = uiomove((caddr_t)(dma_va + DMA_BOUNCE_OFF + skip), (int)chunk, uio);
++		if (error != 0) {
++			break;
++		}
++		done += chunk;
++	}
++	lck_mtx_unlock(&sweet_emmc_lock);
++
++	return error;
 +}
 +
 +static int
