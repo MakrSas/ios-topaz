@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,745 @@
+@@ -0,0 +1,680 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT probe for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -254,60 +254,6 @@ new file mode 100644
 +}
 +
 +static int
-+sd_read_block_sdma(uint32_t lba, uint8_t out[512])
-+{
-+	static vm_offset_t sdma_va = 0;
-+	static uint64_t sdma_pa = 0;
-+	vm_offset_t va = sdma_va;
-+	uint64_t pa = sdma_pa;
-+	ppnum_t pn;
-+	uint8_t old_hc;
-+	uint16_t old_hc2;
-+	uint32_t st = 0;
-+	int err;
-+
-+	if (va == 0) {
-+		if (kmem_alloc_contig(kernel_map, &va, PAGE_SIZE, PAGE_MASK, 0, 0,
-+		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-+			return ENOMEM;
-+		}
-+		pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
-+		if (!pn) {
-+			return ENOMEM;
-+		}
-+		pa = ptoa_64(pn);
-+		sdma_va = va;
-+		sdma_pa = pa;
-+	}
-+	old_hc = sd_rd8(SDHCI_HOST_CONTROL);
-+	old_hc2 = sd_rd16(SDHCI_HOST_CONTROL2);
-+	flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
-+	sd_wr8(SDHCI_HOST_CONTROL, (uint8_t)(old_hc & ~0x18u));   /* DMASEL=0: SDMA */
-+	sd_wr16(SDHCI_HOST_CONTROL2, (uint16_t)(old_hc2 | 0x3000u)); /* V4_MODE | 64BIT_ADDR */
-+	sd_wr32(0x00u, (uint32_t)pa);
-+	sd_wr32(SDHCI_ADMA_ADDRESS, (uint32_t)pa);               /* 0x58 = SDMA sys addr */
-+	sd_wr32(SDHCI_ADMA_ADDRESS_HI, (uint32_t)(pa >> 32));
-+	sd_wr32(SDHCI_INT_STATUS, 0xffffffffu);
-+	sd_wr16(SDHCI_BLOCK_SIZE, 0x7200u);
-+	sd_wr16(SDHCI_BLOCK_COUNT, 1u);
-+	sd_wr32(SDHCI_ARGUMENT, lba);
-+	sd_wr16(SDHCI_TRANSFER_MODE, 0x0011u);                   /* DMA en + read */
-+	__asm__ volatile("dsb sy" ::: "memory");
-+	sd_wr16(SDHCI_COMMAND, (uint16_t)((17u << 8) | 0x3au));
-+	err = sd_wait_int(INT_CMD_COMPLETE | INT_XFER_COMPLETE, 100000u, &st);
-+	sd_wr8(SDHCI_HOST_CONTROL, old_hc);
-+	sd_wr16(SDHCI_HOST_CONTROL2, old_hc2);
-+	flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
-+	if (err != 0) {
-+		printf("SWEET EMMC: SDMA(LBA %u) err=%d st=0x%x pstate=0x%x\n",
-+		    lba, err, st, sd_rd32(SDHCI_PRESENT_STATE));
-+		return EIO;
-+	}
-+	memcpy(out, (void *)(uintptr_t)va, 512u);
-+	return 0;
-+}
-+
-+static int
 +sd_read_block_pio(uint32_t lba, uint8_t buf[512])
 +{
 +	uint32_t st = 0;
@@ -543,12 +489,14 @@ new file mode 100644
 +		}
 +		delay(2000);
 +	}
++	delay(1000);
 +	for (i = 0; i < 3u; i++) {
 +		if (sd_send_cmd(3u, EMMC_RCA << 16, 0x1au, &r1) == 0) {
 +			break;
 +		}
 +		delay(2000);
 +	}
++	delay(1000);
 +	for (i = 0; i < 3u; i++) {
 +		if (sd_send_cmd(7u, EMMC_RCA << 16, 0x1bu, &r1) == 0) {
 +			break;
@@ -583,12 +531,9 @@ new file mode 100644
 +	uint32_t i;
 +	uint8_t sec[512];
 +	uint8_t adma_sec[512];
-+	uint8_t sdma_sec[512];
 +	const uint8_t *gpt_hdr = NULL;
 +	int pio_err;
 +	int adma_err;
-+	int sdma_err;
-+	int read_mode = 0;
 +	uint64_t entry_lba = 0;
 +	uint32_t nent = 0;
 +	uint32_t esz = 0;
@@ -672,38 +617,27 @@ new file mode 100644
 +
 +	memset(sec, 0, sizeof(sec));
 +	memset(adma_sec, 0, sizeof(adma_sec));
-+	memset(sdma_sec, 0, sizeof(sdma_sec));
 +	pio_err = sd_read_block_pio(1u, sec);
 +	adma_err = sd_read_block_adma2(1u, adma_sec);
-+	sdma_err = sd_read_block_sdma(1u, sdma_sec);
-+	printf("SWEET EMMC: LBA1 results pio=%d adma2=%d sdma=%d\n", pio_err, adma_err, sdma_err);
++	printf("SWEET EMMC: LBA1 results pio=%d adma2=%d\n", pio_err, adma_err);
 +
-+	if (pio_err == 0 && memcmp(sec, "EFI PART", 8u) == 0) {
-+		gpt_hdr = sec;
-+		read_mode = 0;
-+	} else if (adma_err == 0 && memcmp(adma_sec, "EFI PART", 8u) == 0) {
++	if (adma_err == 0 && memcmp(adma_sec, "EFI PART", 8u) == 0) {
 +		gpt_hdr = adma_sec;
-+		read_mode = 1;
-+	} else if (sdma_err == 0 && memcmp(sdma_sec, "EFI PART", 8u) == 0) {
-+		gpt_hdr = sdma_sec;
-+		read_mode = 2;
++	} else if (pio_err == 0 && memcmp(sec, "EFI PART", 8u) == 0) {
++		gpt_hdr = sec;
 +	} else {
-+		printf("SWEET EMMC: no valid GPT header read (pio=%d adma2=%d sdma=%d)\n",
-+		    pio_err, adma_err, sdma_err);
-+		return (pio_err != 0 && adma_err != 0 && sdma_err != 0) ? EIO : ENXIO;
++		printf("SWEET EMMC: no valid GPT header read (pio=%d adma2=%d)\n", pio_err, adma_err);
++		return (pio_err != 0 && adma_err != 0) ? EIO : ENXIO;
 +	}
 +
 +	if (pio_err == 0 && adma_err == 0 && memcmp(sec, adma_sec, 512u) == 0) {
 +		printf("SWEET EMMC: 64-bit ADMA2 matches PIO OK\n");
 +	}
-+	if (pio_err == 0 && sdma_err == 0 && memcmp(sec, sdma_sec, 512u) == 0) {
-+		printf("SWEET EMMC: SDMA matches PIO OK\n");
-+	}
 +
 +	memcpy(&entry_lba, gpt_hdr + 72u, 8u);
 +	memcpy(&nent, gpt_hdr + 80u, 4u);
 +	memcpy(&esz, gpt_hdr + 84u, 4u);
-+	printf("SWEET EMMC: GPT entries=%u size=%u lba=%llu (mode=%d)\n", nent, esz, entry_lba, read_mode);
++	printf("SWEET EMMC: GPT entries=%u size=%u lba=%llu\n", nent, esz, entry_lba);
 +
 +	if (esz == 128u && nent > 0u && nent <= 128u) {
 +		uint32_t sectors = (nent * 128u + 511u) / 512u;
@@ -711,10 +645,11 @@ new file mode 100644
 +		uint32_t s;
 +		for (s = 0; s < sectors; s++) {
 +			uint32_t k;
-+			int rerr = (read_mode == 0) ? sd_read_block_pio((uint32_t)(entry_lba + s), sec) :
-+			           (read_mode == 1) ? sd_read_block_adma2((uint32_t)(entry_lba + s), sec) :
-+			                                sd_read_block_sdma((uint32_t)(entry_lba + s), sec);
++			int rerr = (adma_err == 0) ? sd_read_block_adma2((uint32_t)(entry_lba + s), sec) :
++			                             sd_read_block_pio((uint32_t)(entry_lba + s), sec);
 +			if (rerr != 0) {
++				printf("SWEET EMMC: GPT sector %u read err=%d pstate=0x%x\n",
++				    s, rerr, sd_rd32(SDHCI_PRESENT_STATE));
 +				break;
 +			}
 +			for (k = 0; k < 4u && (s * 4u + k) < nent; k++) {
