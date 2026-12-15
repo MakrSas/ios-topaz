@@ -1132,7 +1132,7 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -694,6 +694,12 @@
+@@ -694,6 +694,11 @@
  	extern void sweet_hfs_register(void);
  	sweet_hfs_register();
  #endif
