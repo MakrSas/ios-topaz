@@ -306,7 +306,7 @@ new file mode 100644
 +	return 0;
 +}
 +
-+static void
++static int
 +sd_read_block_adma2(uint32_t lba, uint8_t out[512])
 +{
 +	static vm_offset_t adma_va = 0;
