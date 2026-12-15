@@ -407,7 +407,15 @@ static void cmd_dmesg(int cfd)
 	if (sysctl_name2oid("kern.msgbuf", oid, &n) < 0) { fd_puts(cfd, "dmesg: no kern.msgbuf\n"); return; }
 	char buf[65536]; size_t len = sizeof(buf) - 1;
 	if (sys_sysctl(oid, n, buf, &len, NULL, 0) < 0) { fd_puts(cfd, "dmesg: read failed\n"); return; }
-	buf[len] = 0; fd_puts(cfd, buf);
+	size_t start = 0;
+	for (size_t i = 0; i < len; i++) {
+		if (buf[i] == '\0') {
+			if (i > start) sys_write(cfd, buf + start, i - start);
+			start = i + 1;
+		}
+	}
+	if (len > start) sys_write(cfd, buf + start, len - start);
+	fd_puts(cfd, "\n");
 }
 
 static uint64_t parse_u(const char *s)
@@ -591,6 +599,7 @@ static void handle_client(int cfd, int con_fd)
 				"  bench            - run 100M-iter CPU benchmark (gettimeofday)\n"
 				"  dmesg            - dump kernel message buffer (kern.msgbuf)\n"
 				"  hd <path> [n] [off] - hex dump file or device node (default 256B @ 0)\n"
+			"  gpt              - list GPT partitions on /dev/rdisk0\n"
 				"  emmc [m] [w] [clr]  - run eMMC probe (mode 0|1, width 1|8, vspec_clr)\n"
 				"  reg <off> [val]     - read/write SDHC1 (0..fff) or GCC (1000..1fff)\n"
 				"  uptime              - show seconds since boot\n"

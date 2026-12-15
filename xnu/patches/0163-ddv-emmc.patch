@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_emmc.c b/bsd/dev/sweet_emmc.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_emmc.c
-@@ -0,0 +1,1141 @@
+@@ -0,0 +1,1148 @@
 +/*
 + * ddv (SDM660): read-only SDHCI + GPT block/char driver for internal eMMC (sdhc_1 @ 0xc0c4000).
 + */
@@ -807,6 +807,8 @@ new file mode 100644
 +{
 +	uint64_t first_lba = 0;
 +	uint64_t slice_blocks = 0;
++	off_t raw_off;
++	user_ssize_t raw_resid;
 +	uint64_t off;
 +	uint32_t count;
 +	uint32_t done = 0;
@@ -816,11 +818,16 @@ new file mode 100644
 +		return ENXIO;
 +	}
 +
-+	off = (uint64_t)uio->uio_offset;
-+	if (uio->uio_resid <= 0) {
++	raw_off = uio_offset(uio);
++	if (raw_off < 0) {
++		return EINVAL;
++	}
++	off = (uint64_t)raw_off;
++	raw_resid = uio_resid(uio);
++	if (raw_resid <= 0) {
 +		return 0;
 +	}
-+	count = (uint32_t)uio->uio_resid;
++	count = (raw_resid > (user_ssize_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)raw_resid;
 +
 +	if (off >= slice_blocks * 512ull) {
 +		return 0;
