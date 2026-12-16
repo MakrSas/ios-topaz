@@ -146,7 +146,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index 24f1abc..a2a8c1b 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -875,6 +875,78 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+@@ -875,6 +875,80 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
  #endif
  }
  
@@ -175,7 +175,9 @@ index 24f1abc..a2a8c1b 100644
 +
 +	if ((instr & 0x3F200C00) == 0x38200000) {
 +		uint32_t o3 = (instr >> 15) & 1, opc = (instr >> 12) & 7;
-+		if (o3 == 0) {
++		if (o3 == 0 && opc == 4 && rs == 31) {
++			op = 10;        /* LDAPR: o3=0 opc=100 Rs=31 (was LDSMAX) */
++		} else if (o3 == 0) {
 +			op = opc;
 +		} else if (opc == 0) {
 +			op = 8;         /* SWP */
