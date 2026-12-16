@@ -401,21 +401,57 @@ static void cmd_bench(int cfd)
 	fd_puts(cfd, " ms (chk=0x"); fd_puthex(cfd, acc, 8); fd_puts(cfd, ")\n");
 }
 
-static void cmd_dmesg(int cfd)
+static uint64_t parse_u(const char *s);
+
+static void cmd_dmesg(int cfd, const char *arg)
 {
-	int oid[8]; uint32_t n = 8;
-	if (sysctl_name2oid("kern.msgbuf", oid, &n) < 0) { fd_puts(cfd, "dmesg: no kern.msgbuf\n"); return; }
-	char buf[65536]; size_t len = sizeof(buf) - 1;
-	if (sys_sysctl(oid, n, buf, &len, NULL, 0) < 0) { fd_puts(cfd, "dmesg: read failed\n"); return; }
-	size_t start = 0;
-	for (size_t i = 0; i < len; i++) {
-		if (buf[i] == '\0') {
-			if (i > start) sys_write(cfd, buf + start, i - start);
-			start = i + 1;
+	int oid_log[8], oid_pos[8], oid_tot[8];
+	uint32_t n_log = 8, n_pos = 8, n_tot = 8;
+	if (sysctl_name2oid("hw.sweet_log", oid_log, &n_log) < 0 ||
+	    sysctl_name2oid("hw.sweet_log_pos", oid_pos, &n_pos) < 0) {
+		fd_puts(cfd, "dmesg: hw.sweet_log not available\n");
+		return;
+	}
+	const char *sp = arg;
+	while (*sp == ' ') sp++;
+	uint64_t pos = 0;
+	int keep_pos = 0;
+	if (sp[0] == 'n' && sp[1] == 'e' && sp[2] == 'w' && (sp[3] == 0 || sp[3] == ' ')) {
+		keep_pos = 1;
+	} else if (*sp >= '0' && *sp <= '9') {
+		uint64_t tail = parse_u(sp);
+		uint64_t total = 0;
+		size_t tsz = sizeof(total);
+		if (sysctl_name2oid("hw.sweet_log_total", oid_tot, &n_tot) == 0 &&
+		    sys_sysctl(oid_tot, n_tot, &total, &tsz, NULL, 0) == 0 && total > tail) {
+			pos = total - tail;
 		}
 	}
-	if (len > start) sys_write(cfd, buf + start, len - start);
-	fd_puts(cfd, "\n");
+	if (!keep_pos) {
+		sys_sysctl(oid_pos, n_pos, NULL, NULL, &pos, sizeof(pos));
+	}
+	char buf[2048];
+	uint64_t sent = 0;
+	for (;;) {
+		size_t len = sizeof(buf);
+		if (sys_sysctl(oid_log, n_log, buf, &len, NULL, 0) < 0 || len == 0) {
+			break;
+		}
+		size_t start = 0;
+		for (size_t i = 0; i < len; i++) {
+			if (buf[i] == '\0') {
+				if (i > start) sys_write(cfd, buf + start, i - start);
+				start = i + 1;
+			}
+		}
+		if (len > start) sys_write(cfd, buf + start, len - start);
+		sent += len;
+	}
+	if (sent == 0) {
+		fd_puts(cfd, "(no new kernel log bytes)\n");
+	} else {
+		fd_puts(cfd, "\n");
+	}
 }
 
 static uint64_t parse_u(const char *s)
@@ -706,7 +742,7 @@ static void handle_client(int cfd, int con_fd)
 				"  stat <path>      - stat file/device node\n"
 				"  cpufreq [0|1|2]  - get/set SDM660 cpufreq mode (0=off, 1=dyn, 2=max)\n"
 				"  bench            - run 100M-iter CPU benchmark (gettimeofday)\n"
-				"  dmesg            - dump kernel message buffer (kern.msgbuf)\n"
+				"  dmesg [new|N]    - dump full boot log, unread delta, or last N bytes\n"
 				"  hd <path> [n] [off] - hex dump file or device node (default 256B @ 0)\n"
 			"  gpt              - list GPT partitions on /dev/rdisk0\n"
 				"  emmc [m] [w] [clr]  - run eMMC probe (mode 0|1, width 1|8, vspec_clr)\n"
@@ -745,7 +781,7 @@ static void handle_client(int cfd, int con_fd)
 		} else if (sncmp(line, "emmc", 4) == 0) {
 			cmd_emmc(cfd, line+4);
 		} else if (scmp(line, "dmesg") == 0) {
-			cmd_dmesg(cfd);
+			cmd_dmesg(cfd, line + 5);
 		} else if (scmp(line, "bench") == 0) {
 			cmd_bench(cfd);
 		} else if (scmp(line, "cpufreq") == 0) {
