@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MichuuMichuu18 <michuumichuu18@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:25:00 +0100
+Subject: [PATCH] ddv-0167: blit composed back buffer to fPixels when fVig0 is NULL
+
+---
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4f5ab23..9c1e2d0 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -804,9 +804,23 @@ void
+ AppleCLCD::flipBack(void)
+ {
+ 	uint32_t idx = fFlipIdx ^ 1;
+-	sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
+-	scanFrom(fFlipPhys[idx], fRowBytes);
++	uint8_t *buf = (uint8_t *)fFlip[idx]->getBytesNoCopy();
++	sweet_dcache_clean((vm_offset_t)(uintptr_t)buf, (unsigned)fFlip[idx]->getLength());
++	if (fVig0 == NULL && fPixels != 0) {
++		uint8_t *dst = (uint8_t *)fPixels;
++		uint32_t dstStride = fBootStride ? fBootStride : fRowBytes;
++		if (dstStride == fRowBytes) {
++			memcpy(dst, buf, (size_t)fRowBytes * fHeight);
++		} else {
++			for (uint32_t y = 0; y < fHeight; y++) {
++				memcpy(dst + (uint64_t)y * dstStride, buf + (uint64_t)y * fRowBytes, (size_t)fWidth * 4);
++			}
++		}
++		sweet_dcache_clean((vm_offset_t)(uintptr_t)dst, (unsigned)((size_t)dstStride * fHeight));
++	} else if (fVig0 != NULL) {
++		scanFrom(fFlipPhys[idx], fRowBytes);
++	}
+ 	fFlipIdx = idx;
+ }
+ 
+-- 
+2.43.0
