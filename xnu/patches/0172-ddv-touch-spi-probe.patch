@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,262 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
 + * Opt-in via boot-arg ddvtouch=1 (default 0).
@@ -118,6 +118,7 @@ new file mode 100644
 +		}
 +		delay(5);
 +	}
++	printf("DDV TOUCH: set_state %u timeout state=0x%x\n", state, rd32(qup, QUP_STATE));
 +	return -1;
 +}
 +
@@ -159,13 +160,13 @@ new file mode 100644
 +		return -2;
 +	}
 +	if (qup_set_state(qup, QUP_STATE_PAUSE) != 0) {
-+		return -2;
++		return -4;
 +	}
 +	for (i = 0; i < len; i++) {
 +		wr32(qup, QUP_OUTPUT_FIFO, (uint32_t)tx[i] << 24);
 +	}
 +	if (qup_set_state(qup, QUP_STATE_RUN) != 0) {
-+		return -2;
++		return -5;
 +	}
 +	for (i = 0; i < len; i++) {
 +		int t;
