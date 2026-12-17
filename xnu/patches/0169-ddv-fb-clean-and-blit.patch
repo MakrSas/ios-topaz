@@ -11,7 +11,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 index 9011dd3..9011dd4 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -1027,72 +1027,169 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1027,72 +1027,188 @@ AppleCLCD::present(const uint8_t *rec)
  	}
  	if (fFlip[0] != NULL) {
  		flipBack();
@@ -81,13 +81,13 @@ index 9011dd3..9011dd4 100644
 +			}
 +		}
 +		if (l0_copied == 0 && fRowBytes > 0 && fHeight > 0 && fWidth > 0) {
-+			for (uint32_t id = 32; id >= 1; id--) {
++			for (uint32_t id = 32; id >= 2; id--) {
 +				SweetSurface *s = sweet_surface_copy(id);
 +				if (s == NULL) {
 +					continue;
 +				}
 +				uintptr_t sv = s->kernelAddress();
-+				if (sv != 0 && s->bytesPerElement == 4 && s->width > 0 && s->height > 0 &&
++				if (sv != 0 && sv != (uintptr_t)fPixels && s->bytesPerElement == 4 && s->width > 0 && s->height > 0 &&
 +				    (uint64_t)s->bytesPerRow >= (uint64_t)s->width * 4 && s->offset < s->allocSize) {
 +					uint64_t clen = (uint64_t)s->allocSize - (uint64_t)s->offset;
 +					if (clen > 0 && clen <= (32ull << 20)) {
@@ -160,7 +160,26 @@ index 9011dd3..9011dd4 100644
 +			if (fb_nz != 0 || l0_or[1] != 0) {
 +				ddv_saw_nz = 1;
 +			}
-+			IOLog("SWEET FB: DDV170 #%u mask %#x sid0 %u fb_or %#x fb_nz %u l0_pre %#x l0_post %#x copied %u\n",
++			if (rec != NULL) {
++				uint32_t sw_mask = 0;
++				memcpy(&sw_mask, rec + 0x104, sizeof(sw_mask));
++				for (uint32_t k = 0; k < 8; k++) {
++					if ((sw_mask & (1u << k)) == 0) {
++						continue;
++					}
++					uint32_t lsid = 0;
++					memcpy(&lsid, rec + 0x54 + (size_t)k * 4, sizeof(lsid));
++					SweetSurface *ls = (lsid != 0) ? sweet_surface_copy(lsid) : NULL;
++					if (ls != NULL) {
++						IOLog("SWEET FB:   #%u L%u sid %u %ux%u bpe %u\n",
++						    cnt, k, lsid, ls->width, ls->height, ls->bytesPerElement);
++						ls->release();
++					} else {
++						IOLog("SWEET FB:   #%u L%u sid %u (none)\n", cnt, k, lsid);
++					}
++				}
++			}
++			IOLog("SWEET FB: DDV171 #%u mask %#x sid0 %u fb_or %#x fb_nz %u l0_pre %#x l0_post %#x copied %u\n",
 +			    cnt, mask, sid0, fb_or, fb_nz, l0_or[0], l0_or[1], l0_copied);
 +			uint32_t s_hit = 0;
 +			for (uint32_t id = 1; id <= 32; id++) {

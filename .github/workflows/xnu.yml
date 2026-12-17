@@ -52,6 +52,43 @@ jobs:
           git -C dxb checkout -q FETCH_HEAD
           cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
           rm -f dxb/patches/014*.patch dxb/patches/015*.patch dxb/patches/09*.patch
+          : > dxb/local-patches.txt
+          for patch in xnu/patches/*.patch; do
+            name="${patch##*/}"
+            if [ -f "dxb/patches/$name" ]; then
+              printf '%s\n' "$name" >> dxb/local-patches.txt
+            fi
+          done
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          bp = Path("dxb/build.sh")
+          bs = bp.read_text()
+          pat = re.compile(
+              r'^(?P<ind>[ \t]+)else\n'
+              r'(?P<bind>[ \t]+)warning "Skipping patch \$\{PATCH\}[^"]*: \$\{APPLY_CHECK\}"\n'
+              r'(?P=ind)fi$',
+              re.MULTILINE,
+          )
+          matches = list(pat.finditer(bs))
+          if len(matches) != 1:
+              raise SystemExit(f"expected 1 patch skip block in dxb/build.sh, found {len(matches)}")
+          m = matches[0]
+          ind, bind = m.group("ind"), m.group("bind")
+          repl = (
+              ind + "else\n"
+              + bind + '[ -s "${GITHUB_WORKSPACE}/dxb/local-patches.txt" ] || { printf "::error::missing local-patches.txt\\n"; exit 1; }\n'
+              + bind + 'if grep -Fqx "$(basename "$PATCH")" "${GITHUB_WORKSPACE}/dxb/local-patches.txt"; then\n'
+              + bind + '  printf "::error::Required local patch failed: %s: %s\\n" "${PATCH}" "${APPLY_CHECK}"\n'
+              + bind + "  exit 1\n"
+              + bind + "fi\n"
+              + bind + 'warning "Skipping patch ${PATCH} (already upstream, previously applied, or malformed): ${APPLY_CHECK}"\n'
+              + ind + "fi"
+          )
+          bp.write_text(bs[:m.start()] + repl + bs[m.end():])
+          print("Patched dxb/build.sh strict local patch check")
+          PY
           cat << 'EOF' > dxb/patches/0139-xcode16-iorpc.sh
           #!/bin/sh
           set -e
@@ -118,13 +155,43 @@ jobs:
             ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
 
       - name: Build
+        id: build
         working-directory: dxb
         env:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: |
-          command -v ccache >/dev/null 2>&1 && ccache -z || true
-          bash build.sh
-          command -v ccache >/dev/null 2>&1 && ccache -s || true
+          : > build.log
+          command -v ccache >/dev/null 2>&1 && ccache -z >> build.log 2>&1 || true
+
+          set +e
+          bash build.sh >> build.log 2>&1
+          build_rc=$?
+          set -e
+
+          command -v ccache >/dev/null 2>&1 && ccache -s >> build.log 2>&1 || true
+          echo "exit_code=$build_rc" >> "$GITHUB_OUTPUT"
+
+          echo "=== Patch status ==="
+          grep -E 'Applying patch:|Skipping patch |Required local patch failed:|\[warning\]|\[error\]' build.log || true
+          echo "=== Errors / linker (first 120) ==="
+          err_total=$(grep -Ec 'error:|FAILED|ld:' build.log || true)
+          grep -E 'error:|FAILED|ld:' build.log | head -n 120 || true
+          if [ "${err_total:-0}" -gt 120 ]; then
+            echo "... (${err_total} total matching lines; see xnu-build-log artifact)"
+          fi
+
+          if [ "$build_rc" -ne 0 ]; then
+            echo "=== build.log tail (80 lines) ==="
+            tail -n 80 build.log
+          fi
+          exit "$build_rc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-build-log
+          path: dxb/build.log
+          if-no-files-found: warn
 
       - name: Collect
         if: always()
@@ -133,6 +200,20 @@ jobs:
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+          applied=$(grep -c 'Applying patch:' dxb/build.log 2>/dev/null || true)
+          skipped=$(grep -c 'Skipping patch ' dxb/build.log 2>/dev/null || true)
+          failed=$(grep -c 'Required local patch failed:' dxb/build.log 2>/dev/null || true)
+          {
+            echo "## XNU build summary"
+            echo "- Exit code: \`${{ steps.build.outputs.exit_code || 'not run' }}\`"
+            echo "- Patches: ${applied:-0} applied, ${skipped:-0} skipped, ${failed:-0} required-patch failures"
+            echo "- Kernel SHA256:"
+            if [ -s out/SHA256SUMS ]; then
+              sed 's/^/- `/' out/SHA256SUMS | sed 's/$/`/'
+            else
+              echo "  - not produced"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: always()

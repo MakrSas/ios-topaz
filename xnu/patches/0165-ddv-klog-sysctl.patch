@@ -94,7 +94,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  	socket_t so = NULL;
  	struct sockaddr_in to;
 -	uint64_t pos = sweet_log_position();
--	
+-
 -	pos = pos > 65536 ? pos - 65536 : 0;
 +	uint64_t pos = 0;
  	bzero(&to, sizeof(to));
