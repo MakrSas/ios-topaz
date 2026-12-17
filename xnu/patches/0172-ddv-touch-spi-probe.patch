@@ -176,8 +176,7 @@ new file mode 100644
 +	wr32(qup, QUP_MX_OUTPUT_CNT, 0);
 +	wr32(qup, QUP_MX_INPUT_CNT, 0);
 +
-+	ioc = SPI_IO_C_NO_TRI_STATE | SPI_IO_C_FORCE_CS | SPI_IO_C_CS_SELECT(cs) |
-+	    SPI_IO_C_CS_N_POLARITY(cs);
++	ioc = SPI_IO_C_NO_TRI_STATE | SPI_IO_C_FORCE_CS | SPI_IO_C_CS_SELECT(cs);
 +	wr32(qup, SPI_IO_CONTROL, ioc);
 +
 +	if (qup_set_state(qup, QUP_STATE_RUN) != 0) {
