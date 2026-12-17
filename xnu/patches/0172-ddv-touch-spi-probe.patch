@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,335 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
 + * Opt-in via boot-arg ddvtouch=1 (default 0).
@@ -186,9 +186,10 @@ new file mode 100644
 +		return -4;
 +	}
 +	printf("DDV TOUCH: cs=%u pause state=0x%x op=0x%x\n", cs, rd32(qup, QUP_STATE), rd32(qup, QUP_OPERATIONAL));
-+	printf("DDV TOUCH: cs=%u pause pins g12=%u g13=%u g14=%u g15=%u\n", cs,
++	printf("DDV TOUCH: cs=%u pause pins g12=%u g13=%u g14=%u g15=%u g66=%u g67=%u\n", cs,
 +	    rd32(ddv_tlmm_base, TLMM_IO(12)) & 1u, rd32(ddv_tlmm_base, TLMM_IO(13)) & 1u,
-+	    rd32(ddv_tlmm_base, TLMM_IO(14)) & 1u, rd32(ddv_tlmm_base, TLMM_IO(15)) & 1u);
++	    rd32(ddv_tlmm_base, TLMM_IO(14)) & 1u, rd32(ddv_tlmm_base, TLMM_IO(15)) & 1u,
++	    rd32(ddv_tlmm_base, TLMM_IO(66)) & 1u, rd32(ddv_tlmm_base, TLMM_IO(67)) & 1u);
 +	wr32(qup, QUP_OPERATIONAL, QUP_OP_OUT_SERVICE);
 +	while (tx_sent < len && (rd32(qup, QUP_OPERATIONAL) & QUP_OP_OUT_FIFO_FULL) == 0) {
 +		wr32(qup, QUP_OUTPUT_FIFO, (uint32_t)tx[tx_sent] << 24);
@@ -295,6 +296,17 @@ new file mode 100644
 +			wr32(tlmm, TLMM_IO(66), io66 | 2u);
 +			printf("DDV TOUCH: reset released, io=0x%x, waiting 120 ms\n", rd32(tlmm, TLMM_IO(66)));
 +			ddv_sleep_ms(120);
++		}
++	}
++	printf("DDV TOUCH: post-reset g66=0x%x/0x%x g67=0x%x/0x%x\n",
++	    rd32(tlmm, TLMM_CFG(66)), rd32(tlmm, TLMM_IO(66)),
++	    rd32(tlmm, TLMM_CFG(67)), rd32(tlmm, TLMM_IO(67)));
++	{
++		int k;
++		for (k = 0; k < 6; k++) {
++			printf("DDV TOUCH: intpoll[%d] g67_int=%u g13_miso=%u\n", k,
++			    rd32(tlmm, TLMM_IO(67)) & 1u, rd32(tlmm, TLMM_IO(13)) & 1u);
++			ddv_sleep_ms(20);
 +		}
 +	}
 +	printf("DDV TOUCH: QUP4 ver=0x%x cfg=0x%x state=0x%x spi_cfg=0x%x spi_ioc=0x%x\n",
