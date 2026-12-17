@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,247 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
 + * Opt-in via boot-arg ddvtouch=1 (default 0).
@@ -165,6 +165,9 @@ new file mode 100644
 +		rx[i] = (uint8_t)(rd32(qup, QUP_INPUT_FIFO) & 0xffu);
 +	}
 +	(void)qup_set_state(qup, QUP_STATE_RESET);
++	printf("DDV TOUCH: xfer cs=%u op=0x%x err=0x%x spi_err=0x%x mx_in=%u mx_out=%u\n",
++	    cs, rd32(qup, QUP_OPERATIONAL), rd32(qup, QUP_ERROR_FLAGS),
++	    rd32(qup, SPI_ERROR_FLAGS), rd32(qup, QUP_MX_INPUT_CNT), rd32(qup, QUP_MX_OUTPUT_CNT));
 +	wr32(qup, SPI_IO_CONTROL, SPI_IO_C_NO_TRI_STATE | SPI_IO_C_CS_SELECT(cs));
 +	return 0;
 +}
@@ -221,6 +224,14 @@ new file mode 100644
 +	printf("DDV TOUCH: QUP4 ver=0x%x cfg=0x%x state=0x%x spi_cfg=0x%x spi_ioc=0x%x\n",
 +	    rd32(qup, QUP_HW_VERSION), rd32(qup, QUP_CONFIG), rd32(qup, QUP_STATE),
 +	    rd32(qup, SPI_CONFIG), rd32(qup, SPI_IO_CONTROL));
++	printf("DDV TOUCH: post GCC spi_cbcr=0x%x rcgr=0x%x/0x%x\n",
++	    rd32(gcc, GCC_QUP4_SPI_CBCR), rd32(gcc, GCC_QUP4_SPI_CMD_RCGR),
++	    rd32(gcc, GCC_QUP4_SPI_CFG_RCGR));
++	printf("DDV TOUCH: post TLMM g12=0x%x/0x%x g13=0x%x/0x%x g14=0x%x/0x%x g15=0x%x/0x%x\n",
++	    rd32(tlmm, TLMM_CFG(12)), rd32(tlmm, TLMM_IO(12)),
++	    rd32(tlmm, TLMM_CFG(13)), rd32(tlmm, TLMM_IO(13)),
++	    rd32(tlmm, TLMM_CFG(14)), rd32(tlmm, TLMM_IO(14)),
++	    rd32(tlmm, TLMM_CFG(15)), rd32(tlmm, TLMM_IO(15)));
 +
 +	/* Read-only probe CS0 (FocalTech FT8719, mode 1) */
 +	tx[0] = 0x80; tx[1] = 0xa3; tx[2] = 0x00; tx[3] = 0x00; tx[4] = 0x00; tx[5] = 0x00;
