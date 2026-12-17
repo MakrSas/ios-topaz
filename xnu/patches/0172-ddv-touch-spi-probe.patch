@@ -70,7 +70,7 @@ new file mode 100644
 +#define QUP_STATE_VALID		(1u << 2)
 +#define QUP_STATE_RESET		0u
 +#define QUP_STATE_RUN		1u
-+#define QUP_STATE_PAUSE		2u
++#define QUP_STATE_PAUSE		3u
 +#define QUP_STATE_MASK		3u
 +#define QUP_OP_IN_FIFO_NOT_EMPTY (1u << 5)
 +#define QUP_OP_OUT_FIFO_FULL	(1u << 6)
