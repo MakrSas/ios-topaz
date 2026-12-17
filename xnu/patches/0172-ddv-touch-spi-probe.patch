@@ -13,10 +13,11 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,305 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
-+ * Opt-in via boot-arg ddvtouch=1 (default 0).
++ * Opt-in: ddvtouch=1, ddvtouchdelay=<s> (15), ddvtouchrst=1,
++ * ddvtouchrstwait=<ms> (120).
 + */
 +#include <kern/clock.h>
 +#include <kern/thread.h>
@@ -55,40 +56,34 @@ new file mode 100644
 +#define QUP_ERROR_FLAGS_EN	0x0020u
 +#define QUP_OPERATIONAL_MASK	0x0028u
 +#define QUP_HW_VERSION		0x0030u
-+#define QUP_MX_WRITE_CNT	0x0150u
-+#define QUP_MX_READ_CNT		0x0208u
 +#define QUP_MX_OUTPUT_CNT	0x0100u
 +#define QUP_OUTPUT_FIFO		0x0110u
++#define QUP_MX_WRITE_CNT	0x0150u
 +#define QUP_MX_INPUT_CNT	0x0200u
 +#define QUP_INPUT_FIFO		0x0218u
++#define QUP_MX_READ_CNT		0x0208u
 +#define SPI_CONFIG		0x0300u
 +#define SPI_IO_CONTROL		0x0304u
 +#define SPI_ERROR_FLAGS		0x0308u
 +#define SPI_ERROR_FLAGS_EN	0x030cu
 +
 +#define QUP_CONFIG_SPI_MODE	(1u << 8)
++#define QUP_CONFIG_CLOCK_AUTO_GATE	(1u << 13)
 +#define QUP_STATE_VALID		(1u << 2)
 +#define QUP_STATE_RESET		0u
 +#define QUP_STATE_RUN		1u
 +#define QUP_STATE_PAUSE		3u
 +#define QUP_STATE_MASK		3u
-+#define QUP_OP_IN_FIFO_NOT_EMPTY (1u << 5)
-+#define QUP_OP_OUT_FIFO_FULL	(1u << 6)
 +#define QUP_OP_MAX_INPUT_DONE	(1u << 11)
 +#define QUP_OP_MAX_OUTPUT_DONE	(1u << 10)
 +#define QUP_OP_IN_SERVICE	(1u << 9)
-+#define QUP_OP_OUT_SERVICE	(1u << 8)
-+#define QUP_CONFIG_CLOCK_AUTO_GATE	(1u << 13)
++#define QUP_OP_IN_FIFO_NOT_EMPTY	(1u << 5)
 +#define SPI_IO_C_FORCE_CS	(1u << 11)
-+#define SPI_IO_C_CLK_IDLE_HIGH	(1u << 10)
-+#define SPI_IO_C_MX_CS_MODE	(1u << 8)
 +#define SPI_IO_C_CS_SELECT(x)	(((uint32_t)(x) & 3u) << 2)
 +#define SPI_IO_C_NO_TRI_STATE	(1u << 0)
-+#define SPI_IO_C_CS_N_POLARITY(x)	(1u << (4u + ((x) & 3u)))
 +
 +static bool ddv_touch_started;
 +static int ddv_touch_chan;
-+static vm_offset_t ddv_tlmm_base;
 +
 +static inline uint32_t
 +rd32(vm_offset_t base, uint32_t off)
@@ -107,7 +102,6 @@ new file mode 100644
 +ddv_sleep_ms(uint32_t ms)
 +{
 +	uint64_t deadline;
-+
 +	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 +	(void)assert_wait_deadline(&ddv_touch_chan, THREAD_UNINT, deadline);
 +	thread_block(THREAD_CONTINUE_NULL);
@@ -117,44 +111,68 @@ new file mode 100644
 +qup_set_state(vm_offset_t qup, uint32_t state)
 +{
 +	int i;
-+
++	uint32_t s;
 +	for (i = 0; i < 1000; i++) {
-+		if ((rd32(qup, QUP_STATE) & QUP_STATE_VALID) != 0) {
++		if ((rd32(qup, QUP_STATE) & QUP_STATE_VALID) != 0)
 +			break;
-+		}
 +		delay(5);
 +	}
 +	wr32(qup, QUP_STATE, state);
 +	for (i = 0; i < 1000; i++) {
-+		uint32_t s = rd32(qup, QUP_STATE);
-+		if ((s & QUP_STATE_VALID) != 0 && (s & QUP_STATE_MASK) == state) {
++		s = rd32(qup, QUP_STATE);
++		if ((s & QUP_STATE_VALID) != 0 && (s & QUP_STATE_MASK) == state)
 +			return 0;
-+		}
 +		delay(5);
 +	}
 +	printf("DDV TOUCH: set_state %u timeout state=0x%x\n", state, rd32(qup, QUP_STATE));
 +	return -1;
 +}
 +
++/* Clocks on and verified before anything touches the chip. */
++static void
++ddv_enable_spi_clocks(vm_offset_t gcc)
++{
++	int i;
++	wr32(gcc, GCC_BLSP1_AHB_VOTE, rd32(gcc, GCC_BLSP1_AHB_VOTE) | GCC_BLSP1_AHB_BIT);
++	for (i = 0; i < 100 && (rd32(gcc, GCC_BLSP1_AHB_HALT) & GCC_BLSP1_AHB_BIT) != 0; i++)
++		delay(10);
++	/* CFG=7: XO-derived ~4.8 MHz, proven on this unit; do not guess others. */
++	wr32(gcc, GCC_QUP4_SPI_CFG_RCGR, 7u);
++	wr32(gcc, GCC_QUP4_SPI_CMD_RCGR, 1u);
++	for (i = 0; i < 100 && (rd32(gcc, GCC_QUP4_SPI_CMD_RCGR) & 1u) != 0; i++)
++		delay(10);
++	wr32(gcc, GCC_QUP4_SPI_CBCR, rd32(gcc, GCC_QUP4_SPI_CBCR) | 1u);
++	for (i = 0; i < 100 && (rd32(gcc, GCC_QUP4_SPI_CBCR) & 0x80000000u) != 0; i++)
++		delay(10);
++	printf("DDV TOUCH: clk ahb_halt=0x%x cbcr=0x%x rcgr=0x%x/0x%x\n",
++	    rd32(gcc, GCC_BLSP1_AHB_HALT), rd32(gcc, GCC_QUP4_SPI_CBCR),
++	    rd32(gcc, GCC_QUP4_SPI_CMD_RCGR), rd32(gcc, GCC_QUP4_SPI_CFG_RCGR));
++}
++
 +/*
-+ * Simple full-duplex 8-bit FIFO polled transfer (len <= 16).
++ * Full-duplex 8-bit polled FIFO transfer. Asserts CS via FORCE_CS for the
++ * whole exchange and deasserts it on EVERY exit path.
 + */
 +static int
 +qup_spi_xfer(vm_offset_t qup, uint32_t cs, int cpha, const uint8_t *tx, uint8_t *rx, uint32_t len)
 +{
-+	uint32_t i, ioc, iomode, qcfg, op, tx_sent = 0, rx_got = 0;
-+	uint32_t ob, ib, ofifo, ififo;
-+	int t;
++	uint32_t i, op, iomode, qcfg, ioc, got, ob, ib, ofifo, ififo, qerr, serr;
++	int t, rc;
 +
-+	if (qup_set_state(qup, QUP_STATE_RESET) != 0) {
++	rc = 0;
++	got = 0;
++	for (i = 0; i < len; i++)
++		rx[i] = 0;
++
++	if (qup_set_state(qup, QUP_STATE_RESET) != 0)
 +		return -1;
-+	}
 +	wr32(qup, QUP_ERROR_FLAGS, 0x7fu);
 +	wr32(qup, SPI_ERROR_FLAGS, 0x03u);
-+	wr32(qup, QUP_OPERATIONAL, 0);
++	wr32(qup, QUP_OPERATIONAL, 0x3f00u);
 +	wr32(qup, QUP_OPERATIONAL_MASK, 0);
 +	wr32(qup, QUP_ERROR_FLAGS_EN, 0);
 +	wr32(qup, SPI_ERROR_FLAGS_EN, 0);
++
 +	iomode = rd32(qup, QUP_IO_M_MODES);
 +	iomode &= ~((1u << 15) | (1u << 14) | (3u << 12) | (3u << 10));
 +	wr32(qup, QUP_IO_M_MODES, iomode);
@@ -162,15 +180,16 @@ new file mode 100644
 +	ib = ((iomode >> 5) & 3u) ? ((iomode >> 5) & 3u) * 16u : 4u;
 +	ofifo = (ob * (2u << ((iomode >> 2) & 7u))) / 4u;
 +	ififo = (ib * (2u << ((iomode >> 7) & 7u))) / 4u;
-+	printf("DDV TOUCH: cs=%u iomode=0x%x out_fifo=%u in_fifo=%u words\n", cs, iomode, ofifo, ififo);
 +	if (len > ofifo || len > ififo) {
-+		return -6;
++		printf("DDV TOUCH: cs=%u len=%u exceeds fifo out=%u in=%u\n", cs, len, ofifo, ififo);
++		return -7;
 +	}
++
 +	qcfg = rd32(qup, QUP_CONFIG);
-+	qcfg &= ~((1u << 7) | (1u << 6) | 0x1fu | QUP_CONFIG_CLOCK_AUTO_GATE);
++	qcfg &= ~(QUP_CONFIG_CLOCK_AUTO_GATE | (1u << 7) | (1u << 6) | 0x1fu);
 +	qcfg |= QUP_CONFIG_SPI_MODE | 7u;
 +	wr32(qup, QUP_CONFIG, qcfg);
-+	wr32(qup, SPI_CONFIG, cpha ? 0u : (1u << 9)); /* INPUT_FIRST for mode 0 */
++	wr32(qup, SPI_CONFIG, cpha ? 0u : (1u << 9));
 +	wr32(qup, QUP_MX_WRITE_CNT, len);
 +	wr32(qup, QUP_MX_READ_CNT, len);
 +	wr32(qup, QUP_MX_OUTPUT_CNT, 0);
@@ -179,159 +198,113 @@ new file mode 100644
 +	ioc = SPI_IO_C_NO_TRI_STATE | SPI_IO_C_FORCE_CS | SPI_IO_C_CS_SELECT(cs);
 +	wr32(qup, SPI_IO_CONTROL, ioc);
 +
-+	if (qup_set_state(qup, QUP_STATE_RUN) != 0) {
-+		return -2;
-+	}
-+	if (qup_set_state(qup, QUP_STATE_PAUSE) != 0) {
-+		return -4;
-+	}
-+	printf("DDV TOUCH: cs=%u pause state=0x%x op=0x%x\n", cs, rd32(qup, QUP_STATE), rd32(qup, QUP_OPERATIONAL));
-+	printf("DDV TOUCH: cs=%u pause pins g12=%u g13=%u g14=%u g15=%u g66=%u g67=%u\n", cs,
-+	    rd32(ddv_tlmm_base, TLMM_IO(12)) & 1u, rd32(ddv_tlmm_base, TLMM_IO(13)) & 1u,
-+	    rd32(ddv_tlmm_base, TLMM_IO(14)) & 1u, rd32(ddv_tlmm_base, TLMM_IO(15)) & 1u,
-+	    rd32(ddv_tlmm_base, TLMM_IO(66)) & 1u, rd32(ddv_tlmm_base, TLMM_IO(67)) & 1u);
-+	wr32(qup, QUP_OPERATIONAL, QUP_OP_OUT_SERVICE);
-+	while (tx_sent < len && (rd32(qup, QUP_OPERATIONAL) & QUP_OP_OUT_FIFO_FULL) == 0) {
-+		wr32(qup, QUP_OUTPUT_FIFO, (uint32_t)tx[tx_sent] << 24);
-+		tx_sent++;
-+	}
-+	printf("DDV TOUCH: cs=%u preloaded=%u op=0x%x\n", cs, tx_sent, rd32(qup, QUP_OPERATIONAL));
-+	if (qup_set_state(qup, QUP_STATE_RUN) != 0) {
-+		return -5;
-+	}
-+	for (t = 0; t < 20000 && rx_got < len; t++) {
++	if (qup_set_state(qup, QUP_STATE_RUN) != 0) { rc = -2; goto out; }
++	if (qup_set_state(qup, QUP_STATE_PAUSE) != 0) { rc = -4; goto out; }
++	for (i = 0; i < len; i++)
++		wr32(qup, QUP_OUTPUT_FIFO, (uint32_t)tx[i] << 24);
++	if (qup_set_state(qup, QUP_STATE_RUN) != 0) { rc = -5; goto out; }
++
++	for (t = 0; t < 20000 && got < len; t++) {
 +		op = rd32(qup, QUP_OPERATIONAL);
 +		if ((op & QUP_OP_IN_SERVICE) != 0) {
 +			wr32(qup, QUP_OPERATIONAL, QUP_OP_IN_SERVICE);
-+			while (rx_got < len && (rd32(qup, QUP_OPERATIONAL) & QUP_OP_IN_FIFO_NOT_EMPTY) != 0) {
-+				rx[rx_got++] = (uint8_t)(rd32(qup, QUP_INPUT_FIFO) & 0xffu);
-+			}
++			while (got < len &&
++			    (rd32(qup, QUP_OPERATIONAL) & QUP_OP_IN_FIFO_NOT_EMPTY) != 0)
++				rx[got++] = (uint8_t)(rd32(qup, QUP_INPUT_FIFO) & 0xffu);
 +		}
-+		if ((op & QUP_OP_OUT_SERVICE) != 0) {
-+			wr32(qup, QUP_OPERATIONAL, QUP_OP_OUT_SERVICE);
-+			while (tx_sent < len && (rd32(qup, QUP_OPERATIONAL) & QUP_OP_OUT_FIFO_FULL) == 0) {
-+				wr32(qup, QUP_OUTPUT_FIFO, (uint32_t)tx[tx_sent] << 24);
-+				tx_sent++;
-+			}
-+		}
-+		if (tx_sent == len && rx_got == len &&
-+		    (rd32(qup, QUP_OPERATIONAL) & QUP_OP_MAX_INPUT_DONE) != 0) {
++		if (got == len &&
++		    (rd32(qup, QUP_OPERATIONAL) & (QUP_OP_MAX_INPUT_DONE | QUP_OP_MAX_OUTPUT_DONE)) ==
++		    (QUP_OP_MAX_INPUT_DONE | QUP_OP_MAX_OUTPUT_DONE))
 +			break;
-+		}
-+		delay(10);
++		delay(5);
 +	}
-+	if (rx_got < len) {
-+		printf("DDV TOUCH: cs=%u short rx=%u tx=%u op=0x%x\n", cs, rx_got, tx_sent, rd32(qup, QUP_OPERATIONAL));
-+		(void)qup_set_state(qup, QUP_STATE_RESET);
-+		return -3;
-+	}
-+	printf("DDV TOUCH: xfer cs=%u state=0x%x op=0x%x err=0x%x spi_err=0x%x rd_cnt=%u wr_cnt=%u\n",
-+	    cs, rd32(qup, QUP_STATE), rd32(qup, QUP_OPERATIONAL), rd32(qup, QUP_ERROR_FLAGS),
-+	    rd32(qup, SPI_ERROR_FLAGS), rd32(qup, QUP_MX_READ_CNT), rd32(qup, QUP_MX_WRITE_CNT));
++	if (got < len)
++		rc = -3;
++	qerr = rd32(qup, QUP_ERROR_FLAGS);
++	serr = rd32(qup, SPI_ERROR_FLAGS);
++	if (qerr != 0 || serr != 0)
++		rc = -6;
++	printf("DDV TOUCH: xfer cs=%u op=0x%x err=0x%x spi_err=0x%x got=%u/%u\n",
++	    cs, rd32(qup, QUP_OPERATIONAL), qerr, serr, got, len);
++out:
++	wr32(qup, SPI_IO_CONTROL, SPI_IO_C_NO_TRI_STATE | SPI_IO_C_CS_SELECT(cs));
 +	(void)qup_set_state(qup, QUP_STATE_RESET);
-+	wr32(qup, SPI_IO_CONTROL, SPI_IO_C_NO_TRI_STATE | SPI_IO_C_FORCE_CS | SPI_IO_C_CS_SELECT(cs));
-+	return 0;
++	return rc;
++}
++
++static void
++ddv_probe(vm_offset_t qup, const char *name, uint32_t cs, int cpha, const uint8_t *tx)
++{
++	uint8_t rx[8];
++	int rc;
++	rc = qup_spi_xfer(qup, cs, cpha, tx, rx, 6);
++	printf("DDV TOUCH: %s cs=%u rc=%d rx=%02x %02x %02x %02x %02x %02x\n",
++	    name, cs, rc, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5]);
 +}
 +
 +static void
 +ddv_touch_thread(void *arg __unused, wait_result_t w __unused)
 +{
-+	uint32_t delay_s = 15;
++	uint32_t delay_s = 15, rstwait = 120, pin, io66;
 +	vm_offset_t gcc, tlmm, qup;
-+	uint8_t tx[8] = {0}, rx[8] = {0};
-+	int rc;
-+	uint64_t deadline;
++	int rst, k;
++	static const uint8_t ft_id8[6] = { 0xa3, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	static const uint8_t ft_id16[6] = { 0x80, 0x00, 0xa3, 0x00, 0x00, 0x00 };
++	static const uint8_t hx_id[6] = { 0xf3, 0x00, 0x00, 0x00, 0x00, 0x00 };
 +
 +	(void)PE_parse_boot_argn("ddvtouchdelay", &delay_s, sizeof(delay_s));
 +	printf("DDV TOUCH: waiting %us before BLSP1 QUP4 SPI probe\n", delay_s);
-+	clock_interval_to_deadline(delay_s * 1000u, NSEC_PER_MSEC, &deadline);
-+	(void)assert_wait_deadline(&ddv_touch_chan, THREAD_UNINT, deadline);
-+	thread_block(THREAD_CONTINUE_NULL);
++	ddv_sleep_ms(delay_s * 1000u);
 +
 +	gcc = ml_io_map(SDM660_GCC_PA, SDM660_GCC_SZ);
 +	tlmm = ml_io_map(SDM660_TLMM_NORTH_PA, SDM660_TLMM_NORTH_SZ);
 +	qup = ml_io_map(SDM660_QUP4_SPI_PA, SDM660_QUP4_SPI_SZ);
-+	ddv_tlmm_base = tlmm;
 +	if (!gcc || !tlmm || !qup) {
-+		printf("DDV TOUCH: ml_io_map failed gcc=%p tlmm=%p qup=%p\n",
-+		    (void *)gcc, (void *)tlmm, (void *)qup);
++		printf("DDV TOUCH: ml_io_map failed\n");
 +		return;
 +	}
 +
-+	wr32(qup, QUP_SW_RESET, 1);
-+	delay(100);
-+	printf("DDV TOUCH: pre GCC ahb_vote=0x%x ahb_halt=0x%x spi_cbcr=0x%x rcgr=0x%x/0x%x\n",
-+	    rd32(gcc, GCC_BLSP1_AHB_VOTE), rd32(gcc, GCC_BLSP1_AHB_HALT),
-+	    rd32(gcc, GCC_QUP4_SPI_CBCR), rd32(gcc, GCC_QUP4_SPI_CMD_RCGR),
-+	    rd32(gcc, GCC_QUP4_SPI_CFG_RCGR));
-+	printf("DDV TOUCH: pre TLMM g12=0x%x g13=0x%x g14=0x%x g15=0x%x g66_rst=0x%x/0x%x g67_irq=0x%x/0x%x\n",
++	printf("DDV TOUCH: pre TLMM g12=0x%x g13=0x%x g14=0x%x g15=0x%x g66=0x%x/0x%x g67=0x%x/0x%x\n",
 +	    rd32(tlmm, TLMM_CFG(12)), rd32(tlmm, TLMM_CFG(13)),
 +	    rd32(tlmm, TLMM_CFG(14)), rd32(tlmm, TLMM_CFG(15)),
 +	    rd32(tlmm, TLMM_CFG(66)), rd32(tlmm, TLMM_IO(66)),
 +	    rd32(tlmm, TLMM_CFG(67)), rd32(tlmm, TLMM_IO(67)));
 +
-+	/* Enable BLSP1 AHB + QUP4 SPI apps clock at 4.8 MHz (XO / 4: hid_div=7) */
-+	wr32(gcc, GCC_BLSP1_AHB_VOTE, rd32(gcc, GCC_BLSP1_AHB_VOTE) | GCC_BLSP1_AHB_BIT);
-+	wr32(gcc, GCC_QUP4_SPI_CFG_RCGR, 7u);
-+	wr32(gcc, GCC_QUP4_SPI_CMD_RCGR, 1u);
-+	delay(50);
-+	wr32(gcc, GCC_QUP4_SPI_CBCR, rd32(gcc, GCC_QUP4_SPI_CBCR) | 1u);
-+	delay(50);
-+
-+	/* Mux gpio12..15 to blsp_spi4 (func 1), drive 6mA (2), no pull */
-+	for (uint32_t pin = 12; pin <= 15; pin++) {
++	ddv_enable_spi_clocks(gcc);
++	for (pin = 12; pin <= 15; pin++) {
 +		uint32_t v = rd32(tlmm, TLMM_CFG(pin));
-+		v = (v & ~0x3ffu) | (1u << 2) | (2u << 6);
-+		wr32(tlmm, TLMM_CFG(pin), v);
++		wr32(tlmm, TLMM_CFG(pin), (v & ~0x3ffu) | (1u << 2) | (2u << 6));
++	}
++	printf("DDV TOUCH: QUP4 ver=0x%x\n", rd32(qup, QUP_HW_VERSION));
++	wr32(qup, QUP_SW_RESET, 1);
++	ddv_sleep_ms(1);
++
++	rst = 0;
++	(void)PE_parse_boot_argn("ddvtouchrst", &rst, sizeof(rst));
++	(void)PE_parse_boot_argn("ddvtouchrstwait", &rstwait, sizeof(rstwait));
++	if (rst) {
++		io66 = rd32(tlmm, TLMM_IO(66));
++		wr32(tlmm, TLMM_IO(66), io66 & ~2u);
++		ddv_sleep_ms(10);
++		wr32(tlmm, TLMM_IO(66), io66 | 2u);
++		printf("DDV TOUCH: reset pulse done, waiting %u ms\n", rstwait);
++		ddv_sleep_ms(rstwait);
 +	}
 +
-+	{
-+		int rst = 0;
-+		(void)PE_parse_boot_argn("ddvtouchrst", &rst, sizeof(rst));
-+		if (rst) {
-+			uint32_t io66 = rd32(tlmm, TLMM_IO(66));
-+			printf("DDV TOUCH: reset pulse: g66 io 0x%x -> low\n", io66);
-+			wr32(tlmm, TLMM_IO(66), io66 & ~2u);
-+			ddv_sleep_ms(10);
-+			wr32(tlmm, TLMM_IO(66), io66 | 2u);
-+			printf("DDV TOUCH: reset released, io=0x%x, waiting 120 ms\n", rd32(tlmm, TLMM_IO(66)));
-+			ddv_sleep_ms(120);
-+		}
++	for (k = 0; k < 6; k++) {
++		printf("DDV TOUCH: intpoll[%d] g67=%u g13=%u\n", k,
++		    rd32(tlmm, TLMM_IO(67)) & 1u, rd32(tlmm, TLMM_IO(13)) & 1u);
++		ddv_sleep_ms(20);
 +	}
-+	printf("DDV TOUCH: post-reset g66=0x%x/0x%x g67=0x%x/0x%x\n",
-+	    rd32(tlmm, TLMM_CFG(66)), rd32(tlmm, TLMM_IO(66)),
-+	    rd32(tlmm, TLMM_CFG(67)), rd32(tlmm, TLMM_IO(67)));
-+	{
-+		int k;
-+		for (k = 0; k < 6; k++) {
-+			printf("DDV TOUCH: intpoll[%d] g67_int=%u g13_miso=%u\n", k,
-+			    rd32(tlmm, TLMM_IO(67)) & 1u, rd32(tlmm, TLMM_IO(13)) & 1u);
-+			ddv_sleep_ms(20);
-+		}
-+	}
-+	printf("DDV TOUCH: QUP4 ver=0x%x cfg=0x%x state=0x%x spi_cfg=0x%x spi_ioc=0x%x\n",
-+	    rd32(qup, QUP_HW_VERSION), rd32(qup, QUP_CONFIG), rd32(qup, QUP_STATE),
-+	    rd32(qup, SPI_CONFIG), rd32(qup, SPI_IO_CONTROL));
-+	printf("DDV TOUCH: post GCC spi_cbcr=0x%x rcgr=0x%x/0x%x\n",
-+	    rd32(gcc, GCC_QUP4_SPI_CBCR), rd32(gcc, GCC_QUP4_SPI_CMD_RCGR),
-+	    rd32(gcc, GCC_QUP4_SPI_CFG_RCGR));
-+	printf("DDV TOUCH: post TLMM g12=0x%x/0x%x g13=0x%x/0x%x g14=0x%x/0x%x g15=0x%x/0x%x\n",
-+	    rd32(tlmm, TLMM_CFG(12)), rd32(tlmm, TLMM_IO(12)),
-+	    rd32(tlmm, TLMM_CFG(13)), rd32(tlmm, TLMM_IO(13)),
-+	    rd32(tlmm, TLMM_CFG(14)), rd32(tlmm, TLMM_IO(14)),
-+	    rd32(tlmm, TLMM_CFG(15)), rd32(tlmm, TLMM_IO(15)));
 +
-+	/* Read-only probe CS0 (FocalTech FT8719, mode 1) */
-+	tx[0] = 0x80; tx[1] = 0xa3; tx[2] = 0x00; tx[3] = 0x00; tx[4] = 0x00; tx[5] = 0x00;
-+	rc = qup_spi_xfer(qup, 0, 1, tx, rx, 6);
-+	printf("DDV TOUCH: CS0 FT probe rc=%d rx=%02x %02x %02x %02x %02x %02x\n",
-+	    rc, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5]);
-+
-+	/* Read-only probe CS1 (Himax HX83112A, mode 0) */
-+	tx[0] = 0xf3; tx[1] = 0x00; tx[2] = 0x00; tx[3] = 0x00; tx[4] = 0x00; tx[5] = 0x00;
-+	rc = qup_spi_xfer(qup, 1, 0, tx, rx, 6);
-+	printf("DDV TOUCH: CS1 HX probe rc=%d rx=%02x %02x %02x %02x %02x %02x\n",
-+	    rc, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5]);
++	/*
++	 * spi_4_active muxes ONE CS (gpio14); CS_SELECT(1) drives nothing.
++	 * Sweep both chip framings on CS0, keep one CS1 canary as proof.
++	 */
++	ddv_probe(qup, "FT id8", 0, 1, ft_id8);
++	ddv_probe(qup, "FT id16", 0, 1, ft_id16);
++	ddv_probe(qup, "HX id", 0, 0, hx_id);
++	ddv_probe(qup, "CS1 canary", 1, 1, ft_id8);
 +}
 +
 +void
@@ -339,15 +312,12 @@ new file mode 100644
 +{
 +	int enabled = 0;
 +	thread_t th;
-+
 +	(void)PE_parse_boot_argn("ddvtouch", &enabled, sizeof(enabled));
-+	if (!enabled || ddv_touch_started) {
++	if (!enabled || ddv_touch_started)
 +		return;
-+	}
 +	ddv_touch_started = true;
-+	if (kernel_thread_start(ddv_touch_thread, NULL, &th) == KERN_SUCCESS) {
++	if (kernel_thread_start(ddv_touch_thread, NULL, &th) == KERN_SUCCESS)
 +		thread_deallocate(th);
-+	}
 +}
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
