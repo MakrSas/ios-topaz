@@ -1,25 +1,26 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -122,6 +122,7 @@ bsd/dev/sweet_sample.c		optional sweet_sample
- bsd/dev/sweet_ufs.c		standard
- bsd/dev/sweet_touch.c		standard
- bsd/dev/sweet_emmc.c		standard
-+bsd/dev/sweet_ddv_touch.c	standard
- bsd/dev/sweet_keys.c		standard
- bsd/dev/sweet_usb.c		standard
- bsd/dev/sweet_battery.c		standard
+@@ -111,6 +111,7 @@
+ bsd/dev/sweet_i2c1.c			standard
+ bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/sweet_emmc.c			standard
++bsd/dev/sweet_ddv_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
 diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,236 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
 + * Opt-in via boot-arg ddvtouch=1 (default 0).
 + */
 +#include <kern/clock.h>
 +#include <kern/thread.h>
++#include <kern/sched_prim.h>
 +#include <mach/mach_types.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
@@ -79,6 +80,7 @@ new file mode 100644
 +#define SPI_IO_C_NO_TRI_STATE	(1u << 0)
 +
 +static bool ddv_touch_started;
++static int ddv_touch_chan;
 +
 +static inline uint32_t
 +rd32(vm_offset_t base, uint32_t off)
@@ -172,12 +174,15 @@ new file mode 100644
 +{
 +	uint32_t delay_s = 15;
 +	vm_offset_t gcc, tlmm, qup;
-+	uint8_t tx[8], rx[8];
++	uint8_t tx[8] = {0}, rx[8] = {0};
 +	int rc;
++	uint64_t deadline;
 +
 +	(void)PE_parse_boot_argn("ddvtouchdelay", &delay_s, sizeof(delay_s));
 +	printf("DDV TOUCH: waiting %us before BLSP1 QUP4 SPI probe\n", delay_s);
-+	delay(delay_s * 1000000u);
++	clock_interval_to_deadline(delay_s * 1000u, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&ddv_touch_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
 +
 +	gcc = ml_io_map(SDM660_GCC_PA, SDM660_GCC_SZ);
 +	tlmm = ml_io_map(SDM660_TLMM_NORTH_PA, SDM660_TLMM_NORTH_SZ);
@@ -248,11 +253,14 @@ new file mode 100644
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -589,5 +589,7 @@ bsd_init(void)
+@@ -706,8 +706,10 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	extern int sweet_emmc_init(void);
  	extern void sweet_sample_start(void);
 +	extern void ddv_touch_init(void);
+ 	(void)sweet_emmc_init();
  	sweet_sample_start();
 +	ddv_touch_init();
  #endif
- 	bsd_init_kprintf("calling bsd_init complete\n");
- }
+ 
+ #if CONFIG_PROC_UUID_POLICY
