@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MichuuMichuu18 <michuumichuu18@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 10:00:00 +0100
+Subject: [PATCH] ddv-0168: probe present() fPixels and layer contents
+
+---
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 65 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9011dd2..9011dd3 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1027,7 +1027,72 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	if (fFlip[0] != NULL) {
+ 		flipBack();
+ 	} else if (fVig0 == NULL && fPixels != 0) {
++		static uint32_t ddv_p_cnt;
++		uint32_t cnt = ++ddv_p_cnt;
++		uint32_t fb_or = 0, fb_nz = 0;
++		for (uint32_t y = 24; y < fHeight; y += 32) {
++			const uint32_t *row = (const uint32_t *)(fPixels + (size_t)y * fRowBytes);
++			for (uint32_t x = 0; x < fWidth; x += 32) {
++				uint32_t p = row[x];
++				fb_or |= p;
++				if ((p & 0x00ffffffu) != 0) {
++					fb_nz++;
++				}
++			}
++		}
++		if (fHeight > 24 && fWidth >= 48) {
++			uint32_t mid = fb_nz ? 0xff00ff00u : 0xff0000ffu;
++			uint32_t tx = (cnt * 16u) % fWidth;
++			for (uint32_t y = 0; y < 24; y++) {
++				uint32_t *row = (uint32_t *)(fPixels + (size_t)y * fRowBytes);
++				for (uint32_t x = 0; x < fWidth; x++) {
++					uint32_t c = (x < fWidth / 3) ? 0xffff0000u :
++					    (x < (fWidth * 2) / 3) ? mid : 0xffffffffu;
++					if (x >= tx && x < tx + 12u) {
++						c = 0xffffff00u;
++					}
++					row[x] = c;
++				}
++			}
++		}
+ 		sweet_dcache_clean((vm_offset_t)fPixels, (unsigned)((size_t)fRowBytes * fHeight));
++		if (cnt <= 5 || (cnt % 60) == 0) {
++			uint32_t mask = get32(rec, 0x104);
++			IOLog("SWEET FB: DDV probe #%u %ux%u bpr %u off %d,%d pwrOff %d mask %#x fPix %#lx fb_or %#x fb_nz %u\n",
++			    cnt, fWidth, fHeight, fRowBytes, fOffX, fOffY, fPowerOff ? 1 : 0,
++			    mask, (unsigned long)fPixels, fb_or, fb_nz);
++			for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++				uint32_t sid = (mask & (1u << i)) ? get32(rec, 0x54 + 4 * i) : 0;
++				if (sid == 0) {
++					continue;
++				}
++				SweetSurface *s = sweet_surface_copy(sid);
++				if (s == NULL) {
++					IOLog("SWEET FB:   L%u sid %u -> NULL\n", i, sid);
++					continue;
++				}
++				uintptr_t sv = s->kernelAddress();
++				uint32_t s_or = 0;
++				if (sv != 0 && s->bytesPerElement == 4 && s->width > 0 && s->height > 0) {
++					uint32_t sy_step = s->height > 16 ? s->height / 16 : 1;
++					uint32_t sx_step = s->width > 16 ? s->width / 16 : 1;
++					for (uint32_t y = 0; y < s->height; y += sy_step) {
++						if (s->offset >= s->allocSize || (uint64_t)s->offset + (uint64_t)y * s->bytesPerRow + (uint64_t)s->width * 4 > (uint64_t)s->allocSize) {
++							break;
++						}
++						const uint32_t *row = (const uint32_t *)(sv + s->offset + (size_t)y * s->bytesPerRow);
++						for (uint32_t x = 0; x < s->width; x += sx_step) {
++							s_or |= row[x];
++						}
++					}
++				}
++				IOLog("SWEET FB:   L%u sid %u %ux%u bpr %u bpe %u off %llu sz %llu sv %#lx s_or %#x\n",
++				    i, sid, s->width, s->height, s->bytesPerRow, (unsigned)s->bytesPerElement,
++				    (unsigned long long)s->offset, (unsigned long long)s->allocSize,
++				    (unsigned long)sv, s_or);
++				s->release();
++			}
++		}
+ 	}
+ }
