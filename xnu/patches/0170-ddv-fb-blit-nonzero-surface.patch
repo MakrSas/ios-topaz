@@ -27,7 +27,7 @@ index 9011dd4..9011dd5 100644
  				uint32_t p = row[x];
  				fb_or |= p;
  				if ((p & 0x00ffffffu) != 0) {
-@@ -1087,11 +1087,49 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1087,6 +1087,55 @@ AppleCLCD::present(const uint8_t *rec)
  				}
  				s0->release();
  			}
