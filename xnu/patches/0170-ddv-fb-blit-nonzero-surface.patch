@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MichuuMichuu18 <michuumichuu18@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:55:00 +0100
+Subject: [PATCH] ddv-0170: blit non-zero SweetSurface into fPixels when L0 is zero
+
+---
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 52 ++++++++++++++++++++++++++++++-----
+ 1 file changed, 45 insertions(+), 7 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9011dd4..9011dd5 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1027,13 +1027,13 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	if (fFlip[0] != NULL) {
+ 		flipBack();
+-	} else if (fVig0 == NULL && fPixels != 0) {
++	} else if (fVig0 == NULL && fPixels != 0 && fRowBytes > 0 && fHeight > 0 && fWidth > 0) {
+ 		static uint32_t ddv_p_cnt, ddv_saw_nz;
+ 		uint32_t cnt = ++ddv_p_cnt;
+ 		uint32_t fb_or = 0, fb_nz = 0;
+ 		for (uint32_t y = 8; y < fHeight; y += 32) {
+ 			const uint32_t *row = (const uint32_t *)(fPixels + (size_t)y * fRowBytes);
+-			for (uint32_t x = 0; x < fWidth; x += 32) {
++			for (uint32_t x = 0; x < fWidth && (size_t)(x + 1) * 4 <= fRowBytes; x += 32) {
+ 				uint32_t p = row[x];
+ 				fb_or |= p;
+ 				if ((p & 0x00ffffffu) != 0) {
+@@ -1087,11 +1087,49 @@ AppleCLCD::present(const uint8_t *rec)
+ 				}
+ 				s0->release();
+ 			}
+ 		}
++		if (l0_copied == 0) {
++			for (int pass = 0; pass < 2 && l0_copied == 0; pass++) {
++				for (uint32_t id = 32; id >= 1; id--) {
++					SweetSurface *s = sweet_surface_copy(id);
++					if (s == NULL) {
++						continue;
++					}
++					uintptr_t sv = s->kernelAddress();
++					if (sv != 0 && s->bytesPerElement == 4 && s->width > 0 && s->height > 0 &&
++					    s->bytesPerRow >= (size_t)s->width * 4 && s->offset < s->allocSize) {
++						uint64_t clen = (uint64_t)s->allocSize - (uint64_t)s->offset;
++						if (clen > 0 && clen <= (32ull << 20)) {
++							sweet_dcache_clean((vm_offset_t)(sv + s->offset), (unsigned)clen);
++						}
++						uint32_t nz = 0;
++						uint32_t rstep = s->height > 32 ? s->height / 32 : 1;
++						uint32_t cstep = s->width > 32 ? s->width / 32 : 1;
++						for (uint32_t y = 0; y < s->height; y += rstep) {
++							if ((uint64_t)s->offset + (uint64_t)y * s->bytesPerRow + (uint64_t)s->width * 4 > (uint64_t)s->allocSize) {
++								break;
++							}
++							const uint32_t *row = (const uint32_t *)(sv + s->offset + (size_t)y * s->bytesPerRow);
++							for (uint32_t x = 0; x < s->width; x += cstep) {
++								if ((row[x] & 0x00ffffffu) != 0) {
++									nz++;
++								}
++							}
++						}
++						if (nz > 0) {
++							uint32_t cw = s->width < fWidth ? s->width : fWidth;
++							uint32_t ch = s->height < fHeight ? s->height : fHeight;
++							if ((uint64_t)s->offset + (uint64_t)(ch - 1) * s->bytesPerRow + (uint64_t)cw * 4 <= (uint64_t)s->allocSize &&
++							    (size_t)cw * 4 <= fRowBytes) {
++								for (uint32_t y = 0; y < ch; y++) {
++									memcpy((void *)(fPixels + (size_t)y * fRowBytes),
++									    (const void *)(sv + s->offset + (size_t)y * s->bytesPerRow),
++									    (size_t)cw * 4);
++								}
++								l0_copied = id;
++							}
++						}
++					}
++					s->release();
++					if (l0_copied != 0) {
++						break;
++					}
++				}
++			}
++		}
+ 		if (fHeight >= 8 && fWidth >= 8) {
+ 			uint32_t dot = (l0_or[1] != 0 || fb_nz != 0) ? 0xff00ff00u : ((cnt & 1u) ? 0xffffff00u : 0xff00ffffu);
