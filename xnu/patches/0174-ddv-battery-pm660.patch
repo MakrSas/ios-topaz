@@ -1,12 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ddv <ddv@local>
-Date: Fri, 18 Dec 2026 21:36:29 +0000
+Date: Fri, 18 Dec 2026 21:44:08 +0000
 Subject: [PATCH] ddv-0174: PM660 battery via 0062 SweetBattery
 ---
-diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
---- a/bsd/dev/sweet_spmi.c
-+++ b/bsd/dev/sweet_spmi.c
-@@ -1,7 +1,7 @@
+--- a/bsd/dev/sweet_spmi.c	2026-12-18 21:44:08.066527893 +0100
++++ b/bsd/dev/sweet_spmi.c	2026-12-18 21:44:08.044061615 +0100
+@@ -1,9 +1,9 @@
  /*
 - * Battery-only adaptation of input/sweet_keys.c, observer EXT_READL.
 - * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
@@ -19,7 +18,11 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 + * Peripheral allow-list: smb2 charger/path/USB (0x10-0x13) and the
 + * PM660 fuel gauge batt-info (0x41).
   */
-@@ -16,5 +16,8 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -14,17 +14,21 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  
 -#define SP_CORE_PA 0x0c440000u
 -#define SP_OBS_PA  0x0e600000u
@@ -31,27 +34,26 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 +#define SP_OBS_PA  0x09400000u
 +#define SP_OBS_SZ  0x01000000u
  #define SP_NO_APID 0xffffu
-@@ -20,2 +23,3 @@
- #define SP_NO_APID 0xffffu
 +#define SP_MAX_APID 512u
  
-@@ -24,3 +28,3 @@
+ static vm_offset_t sp_core, sp_obs, sp_cfg;
+ static IOLock *sp_lock;
  static unsigned sp_count;
 -static bool sp_attempted, sp_ready;
 +static bool sp_attempted, sp_ready, sp_v5;
  /* A timed-out command may complete late: never reuse that lane this boot. */
-@@ -26,3 +30,3 @@
- /* A timed-out command may complete late: never reuse that lane this boot. */
 -static bool sp_poisoned[512];
 +static bool sp_poisoned[SP_MAX_APID];
  
-@@ -40,2 +44,5 @@
+ static uint32_t
+ sp_rd(vm_offset_t base, unsigned off)
+@@ -38,19 +42,36 @@
+ sp_find_apid(unsigned ppid)
+ {
  	uint16_t found = SP_NO_APID;
 +	uint16_t found_owner = 0xffffu;
 +	unsigned map_base = sp_v5 ? 0x900u : 0x800u;
 +
- 	for (unsigned i = 0; i < sp_count; ++i) {
-@@ -41,3 +48,6 @@
  	for (unsigned i = 0; i < sp_count; ++i) {
 -		uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
 +		if (map_base + 4u * i + 4u > SP_CORE_SZ) {
@@ -59,19 +61,18 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 +		}
 +		uint32_t map = sp_rd(sp_core, map_base + 4u * i);
  		if (!map || ((map >> 8) & 0xfffu) != ppid) {
-@@ -46,3 +56,3 @@
+ 			continue;
+ 		}
  		unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
 -		if (found == SP_NO_APID || owner == 0) {
 +		if (found == SP_NO_APID || (found_owner != 0 && owner == 0)) {
  			found = (uint16_t)i;
-@@ -48,2 +58,3 @@
- 			found = (uint16_t)i;
 +			found_owner = (uint16_t)owner;
  		}
-@@ -51,2 +62,12 @@
+ 	}
  	return found;
-+}
-+
+ }
+ 
 +static bool
 +sp_allowed(unsigned sid, unsigned addr)
 +{
@@ -80,30 +81,38 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 +	    (peripheral == 0x10u || peripheral == 0x11u ||
 +	     peripheral == 0x12u || peripheral == 0x13u ||
 +	     peripheral == 0x41u);
- }
-@@ -64,6 +85,5 @@
++}
++
+ int
+ sweet_spmi_init(void)
+ {
+@@ -62,24 +83,39 @@
+ 	if (!sp_lock) {
+ 		return -1;
  	}
 -	sp_core = ml_io_map(SP_CORE_PA, 0x2000);
 -	sp_cfg = ml_io_map(SP_CFG_PA, 0x1000);
 -	sp_obs = ml_io_map(SP_OBS_PA, 0x10000); /* EE 0, 512 * 0x80 */
 -	if (!sp_core || !sp_cfg || !sp_obs) {
+-		printf("SWEET BATTERY: SPMI mapping failed\n");
 +	vm_offset_t core = ml_io_map(SP_CORE_PA, SP_CORE_SZ);
 +	vm_offset_t cfg = ml_io_map(SP_CFG_PA, SP_CFG_SZ);
 +	if (!core || !cfg) {
- 		printf("SWEET BATTERY: SPMI mapping failed\n");
-@@ -71,6 +91,5 @@
++		printf("SWEET BATTERY: SPMI mapping failed\
++");
+ 		return -1;
  	}
 -	uint32_t arb_version = sp_rd(sp_core, 0);
 -	sp_count = sp_rd(sp_core, 4) & 0x7ffu;
 -	if (arb_version < 0x50000000u || arb_version >= 0x70000000u ||
 -	    !sp_count || sp_count > 512) {
+-		printf("SWEET BATTERY: unsupported SPMI arb=%#x APIDs=%u\n",
+-		    arb_version, sp_count);
 +	uint32_t arb_version = sp_rd(core, 0);
 +	unsigned count = sp_rd(core, 4) & 0x7ffu;
 +	if (!count || count > SP_MAX_APID) {
- 		printf("SWEET BATTERY: unsupported SPMI arb=%#x APIDs=%u\n",
-@@ -76,3 +95,16 @@
- 		printf("SWEET BATTERY: unsupported SPMI arb=%#x APIDs=%u\n",
--		    arb_version, sp_count);
++		printf("SWEET BATTERY: unsupported SPMI arb=%#x APIDs=%u\
++",
 +		    arb_version, count);
 +		return -1;
 +	}
@@ -117,16 +126,22 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 +	}
 +	sp_obs = ml_io_map(SP_OBS_PA, obs_need);
 +	if (!sp_obs) {
-+		printf("SWEET BATTERY: SPMI observer mapping failed\n");
++		printf("SWEET BATTERY: SPMI observer mapping failed\
++");
  		return -1;
-@@ -80,4 +112,4 @@
+ 	}
  	sp_ready = true;
 -	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
 -	    arb_version, sp_count);
-+	printf("SWEET BATTERY: SPMI arb=%#x v5=%d APIDs=%u, observer reads only\n",
++	printf("SWEET BATTERY: SPMI arb=%#x v5=%d APIDs=%u, observer reads only\
++",
 +	    arb_version, sp_v5 ? 1 : 0, sp_count);
  	return 0;
-@@ -89,6 +121,7 @@
+ }
+ 
+@@ -87,19 +123,20 @@
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
  	/* Restrict access to the battery blocks; keys retain their own lanes. */
 -	unsigned peripheral = addr >> 8;
 -	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
@@ -138,24 +153,35 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 +	/* IOResources can match before PMIC rails settle; retry next poll. */
 +	if (!sp_ready && sweet_spmi_init() != 0) {
  		return -1;
-@@ -96,3 +129,3 @@
+ 	}
  	IOLockLock(sp_lock);
 -	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
 +	uint16_t apid = sp_find_apid((sid << 8) | (addr >> 8));
  	if (apid == SP_NO_APID || sp_poisoned[apid]) {
-@@ -101,3 +134,3 @@
+ 		IOLockUnlock(sp_lock);
+ 		return -1;
  	}
 -	unsigned off = 0x80u * apid;
 +	unsigned off = sp_v5 ? 0x80u * apid : 0x8000u * apid;
  	uint32_t cmd = (1u << 27) | ((addr & 0xffu) << 4);
-diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
---- a/iokit/Kernel/arm/SweetBattery.cpp
-+++ b/iokit/Kernel/arm/SweetBattery.cpp
-@@ -260,2 +260,3 @@
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+ 	*(volatile uint32_t *)(sp_obs + off) = cmd; /* EXT_READL, BC=0 */
+@@ -118,7 +155,8 @@
+ 		delay(1);
+ 	}
+ 	sp_poisoned[apid] = true;
+-	printf("SWEET BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\n",
++	printf("SWEET BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\
++",
+ 	    sid, addr, apid);
+ 	IOLockUnlock(sp_lock);
+ 	return -1;
+
+--- a/iokit/Kernel/arm/SweetBattery.cpp	2026-12-18 21:44:08.079288635 +0100
++++ b/iokit/Kernel/arm/SweetBattery.cpp	2026-12-18 21:44:08.079407525 +0100
+@@ -260,19 +260,16 @@
  void
-+void
  SweetBattery::poll(void)
-@@ -262,10 +263,9 @@
  {
 -	if (fReal && pollTopaz()) {
 -		return;
@@ -173,14 +199,17 @@ diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.c
 +	 */
 +	uint8_t usb, path, charger, error, temperature;
  	uint16_t rawVoltage;
-@@ -272,5 +272,3 @@
  	bool valid = fReal &&
 -	    !sweet_spmi_read(0, 0x4804, &type) && type == 0x0d &&
 -	    !sweet_spmi_read(0, 0x4808, &present) && (present & 1u) &&
 -	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
 +	    readWord(0x41a0, &rawVoltage) && rawVoltage != 0x8000 &&
  	    !sweet_spmi_read(0, 0x1310, &usb) &&
-@@ -294,15 +292,4 @@
+ 	    !sweet_spmi_read(0, 0x110b, &path) &&
+ 	    !sweet_spmi_read(0, 0x1006, &charger) &&
+@@ -292,21 +289,11 @@
+ 	    !(error & 2u) && !(temperature & 0x0cu);
+ 	/* Inhibit (0) does not by itself establish full capacity. */
  	bool full = external && state == 5 && !(error & 2u);
 -	int ma = 0;
 -	uint8_t subtype;
@@ -198,5 +227,11 @@ diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.c
 +	publish(full ? 100 : estimatePercent(mv), mv, 0, external, capable,
 +	    charging, full, true, false);
  }
+ 
++
+ void
+ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+
 -- 
 2.43.0
