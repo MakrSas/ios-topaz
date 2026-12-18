@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,725 @@
+@@ -0,0 +1,727 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch driver (FocalTech FT8719).
 + * Opt-in boot-args:
@@ -372,7 +372,7 @@ new file mode 100644
 +
 +static int
 +fts_read_checked(vm_offset_t qup, int fw_mode, const uint8_t *cmd,
-+    uint32_t cmdlen, uint8_t *out, uint32_t datalen, uint8_t st_out[2])
++    uint32_t cmdlen, uint8_t *out, uint32_t datalen, uint8_t st_out[2], int check_crc)
 +{
 +	uint32_t i, rlen = datalen + 3u;
 +	uint16_t calc, got;
@@ -407,6 +407,8 @@ new file mode 100644
 +	}
 +	calc = fts_crc16(g_fts_rx + 1, datalen);
 +	got = (uint16_t)g_fts_rx[1u + datalen] | ((uint16_t)g_fts_rx[2u + datalen] << 8);
++	if (!check_crc)
++		return 0;
 +	return (calc == got) ? 0 : -2;
 +}
 +
@@ -447,7 +449,7 @@ new file mode 100644
 +			continue;
 +		ddv_sleep_ms(8);
 +		buf[0] = buf[1] = 0;
-+		rc = fts_read_checked(qup, 0, cmd_bt_90, 3, buf, 2, st);
++		rc = fts_read_checked(qup, 0, cmd_bt_90, 3, buf, 2, st, 1);
 +		if (rc == 0 && buf[0] == 0x87u && buf[1] == 0x19u)
 +			break;
 +		printf("DDV FTS: bootid retry %u rc=%d id=%02x %02x st=%02x %02x\n",
@@ -501,7 +503,7 @@ new file mode 100644
 +
 +	for (retry = 0; retry < 100u; retry++) {
 +		buf[0] = 0xffu;
-+		rc = fts_read_checked(qup, 0, cmd_bt_ce, 3, buf, 1, st);
++		rc = fts_read_checked(qup, 0, cmd_bt_ce, 3, buf, 1, st, 1);
 +		if (rc == 0 && buf[0] == 0x00u)
 +			break;
 +		ddv_sleep_ms(1);
@@ -513,7 +515,7 @@ new file mode 100644
 +	}
 +
 +	buf[0] = buf[1] = 0;
-+	rc = fts_read_checked(qup, 0, cmd_bt_cd, 3, buf, 2, st);
++	rc = fts_read_checked(qup, 0, cmd_bt_cd, 3, buf, 2, st, 1);
 +	tp_ecc = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
 +	printf("DDV FTS: ecc tp=0x%04x host=0x%04x (rc=%d)\n", tp_ecc, host_ecc, rc);
 +	if (rc != 0 || tp_ecc != host_ecc)
@@ -529,7 +531,7 @@ new file mode 100644
 +
 +	for (retry = 0; retry < 10u; retry++) {
 +		buf[0] = 0;
-+		rc = fts_read_checked(qup, 1, cmd_fw_a3, 5, buf, 1, st);
++		rc = fts_read_checked(qup, 1, cmd_fw_a3, 5, buf, 1, st, 1);
 +		if (rc == 0 && buf[0] == 0x87u)
 +			break;
 +		printf("DDV FTS: fw ready retry %u rc=%d a3=0x%02x st=%02x %02x\n",
@@ -540,8 +542,8 @@ new file mode 100644
 +		return -1;
 +
 +	buf[1] = buf[2] = 0;
-+	(void)fts_read_checked(qup, 1, cmd_fw_9f, 5, &buf[1], 1, st);
-+	(void)fts_read_checked(qup, 1, cmd_fw_a6, 5, &buf[2], 1, st);
++	(void)fts_read_checked(qup, 1, cmd_fw_9f, 5, &buf[1], 1, st, 1);
++	(void)fts_read_checked(qup, 1, cmd_fw_a6, 5, &buf[2], 1, st, 1);
 +	printf("DDV FTS: FW UP! id=%02x%02x ver=0x%02x st=%02x %02x\n",
 +	    buf[0], buf[1], buf[2], st[0], st[1]);
 +	return 0;
@@ -567,7 +569,7 @@ new file mode 100644
 +			ddv_sleep_ms(sleep_ms);
 +			continue;
 +		}
-+		rc = fts_read_checked(qup, 1, NULL, 0, data, FTS_TOUCH_DATA_LEN, st);
++		rc = fts_read_checked(qup, 1, NULL, 0, data, FTS_TOUCH_DATA_LEN, st, 0);
 +		if (rc == -1) {
 +			spi_err++;
 +			if (spi_err <= 5u || (spi_err % 100u) == 0)
@@ -695,11 +697,11 @@ new file mode 100644
 +		ddv_sleep_ms(rstwait);
 +	}
 +
-+	rc = fts_read_checked(qup, 0, cmd_bt_d0, 3, &val, 1, st);
++	rc = fts_read_checked(qup, 0, cmd_bt_d0, 3, &val, 1, st, 1);
 +	printf("DDV FTS: pre-check st=%02x %02x d0=0x%02x (rc=%d)\n", st[0], st[1], val, rc);
 +
 +	if ((st[1] & 0x01u) != 0) {
-+		rc = fts_read_checked(qup, 1, cmd_fw_a3, 5, &val, 1, st);
++		rc = fts_read_checked(qup, 1, cmd_fw_a3, 5, &val, 1, st, 1);
 +		printf("DDV FTS: already FW mode a3=0x%02x (rc=%d)\n", val, rc);
 +		if (rc != 0 || val != 0x87u)
 +			return;
