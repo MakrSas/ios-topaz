@@ -13,11 +13,10 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,346 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
-+ * Opt-in: ddvtouch=1, ddvtouchdelay=<s> (15), ddvtouchrst=1,
-+ * ddvtouchrstwait=<ms> (120).
++ * Opt-in: ddvtouch=1, ddvtouchdelay=<s> (15), ddvtouchrst=1, ddvtouchrstwait=<ms> (120).
 + */
 +#include <kern/clock.h>
 +#include <kern/thread.h>
@@ -79,6 +78,7 @@ new file mode 100644
 +#define QUP_OP_IN_SERVICE	(1u << 9)
 +#define QUP_OP_IN_FIFO_NOT_EMPTY	(1u << 5)
 +#define SPI_IO_C_FORCE_CS	(1u << 11)
++#define SPI_IO_C_CLK_IDLE_HIGH	(1u << 10)
 +#define SPI_IO_C_CS_SELECT(x)	(((uint32_t)(x) & 3u) << 2)
 +#define SPI_IO_C_NO_TRI_STATE	(1u << 0)
 +
@@ -128,7 +128,6 @@ new file mode 100644
 +	return -1;
 +}
 +
-+/* Clocks on and verified before anything touches the chip. */
 +static void
 +ddv_enable_spi_clocks(vm_offset_t gcc)
 +{
@@ -136,7 +135,6 @@ new file mode 100644
 +	wr32(gcc, GCC_BLSP1_AHB_VOTE, rd32(gcc, GCC_BLSP1_AHB_VOTE) | GCC_BLSP1_AHB_BIT);
 +	for (i = 0; i < 100 && (rd32(gcc, GCC_BLSP1_AHB_HALT) & GCC_BLSP1_AHB_BIT) != 0; i++)
 +		delay(10);
-+	/* CFG=7: XO-derived ~4.8 MHz, proven on this unit; do not guess others. */
 +	wr32(gcc, GCC_QUP4_SPI_CFG_RCGR, 7u);
 +	wr32(gcc, GCC_QUP4_SPI_CMD_RCGR, 1u);
 +	for (i = 0; i < 100 && (rd32(gcc, GCC_QUP4_SPI_CMD_RCGR) & 1u) != 0; i++)
@@ -149,12 +147,8 @@ new file mode 100644
 +	    rd32(gcc, GCC_QUP4_SPI_CMD_RCGR), rd32(gcc, GCC_QUP4_SPI_CFG_RCGR));
 +}
 +
-+/*
-+ * Full-duplex 8-bit polled FIFO transfer. Asserts CS via FORCE_CS for the
-+ * whole exchange and deasserts it on EVERY exit path.
-+ */
 +static int
-+qup_spi_xfer(vm_offset_t qup, uint32_t cs, int cpha, const uint8_t *tx, uint8_t *rx, uint32_t len)
++qup_spi_xfer(vm_offset_t qup, uint32_t cs, int cpha, int cpol, const uint8_t *tx, uint8_t *rx, uint32_t len)
 +{
 +	uint32_t i, op, iomode, qcfg, ioc, got, ob, ib, ofifo, ififo, qerr, serr;
 +	int t, rc;
@@ -196,6 +190,8 @@ new file mode 100644
 +	wr32(qup, QUP_MX_INPUT_CNT, 0);
 +
 +	ioc = SPI_IO_C_NO_TRI_STATE | SPI_IO_C_FORCE_CS | SPI_IO_C_CS_SELECT(cs);
++	if (cpol)
++		ioc |= SPI_IO_C_CLK_IDLE_HIGH;
 +	wr32(qup, SPI_IO_CONTROL, ioc);
 +
 +	if (qup_set_state(qup, QUP_STATE_RUN) != 0) { rc = -2; goto out; }
@@ -233,21 +229,11 @@ new file mode 100644
 +}
 +
 +static void
-+ddv_probe(vm_offset_t qup, const char *name, uint32_t cs, int cpha, const uint8_t *tx)
-+{
-+	uint8_t rx[8];
-+	int rc;
-+	rc = qup_spi_xfer(qup, cs, cpha, tx, rx, 6);
-+	printf("DDV TOUCH: %s cs=%u rc=%d rx=%02x %02x %02x %02x %02x %02x\n",
-+	    name, cs, rc, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5]);
-+}
-+
-+static void
-+ddv_himax_xfer(vm_offset_t qup, const char *name, const uint8_t *tx, uint32_t len)
++ddv_hx_xfer(vm_offset_t qup, const char *name, int cpol, const uint8_t *tx, uint32_t len)
 +{
 +	uint8_t rx[16] = {0};
-+	int rc = qup_spi_xfer(qup, 0, 0, tx, rx, len);
-+	printf("DDV TOUCH HX %s rc=%d tx=", name, rc);
++	int rc = qup_spi_xfer(qup, 0, 0, cpol, tx, rx, len);
++	printf("DDV TOUCH HX %s (mode%d) rc=%d tx=", name, cpol ? 3 : 0, rc);
 +	for (uint32_t i = 0; i < len; i++) printf("%02x ", tx[i]);
 +	printf(" rx=");
 +	for (uint32_t i = 0; i < len; i++) printf("%02x ", rx[i]);
@@ -255,39 +241,63 @@ new file mode 100644
 +}
 +
 +static void
-+ddv_himax_probe(vm_offset_t qup)
++ddv_hx_probe(vm_offset_t qup)
 +{
 +	const uint8_t wake[] = {0xF3, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00};
-+	ddv_himax_xfer(qup, "wake", wake, (uint32_t)sizeof(wake));
-+
++	ddv_hx_xfer(qup, "wake", 0, wake, 7);
++	
 +	const uint8_t cfg1[] = {0xF2, 0x13, 0x31};
 +	const uint8_t cfg2[] = {0xF2, 0x0D, 0x10};
-+	ddv_himax_xfer(qup, "cfg1", cfg1, (uint32_t)sizeof(cfg1));
-+	ddv_himax_xfer(qup, "cfg2", cfg2, (uint32_t)sizeof(cfg2));
-+
++	ddv_hx_xfer(qup, "cfg1", 0, cfg1, 3);
++	ddv_hx_xfer(qup, "cfg2", 0, cfg2, 3);
++	
 +	const uint8_t ver1[] = {0xF3, 0x13, 0x00, 0x00};
 +	const uint8_t ver2[] = {0xF3, 0x0D, 0x00, 0x00};
-+	ddv_himax_xfer(qup, "ver1", ver1, (uint32_t)sizeof(ver1));
-+	ddv_himax_xfer(qup, "ver2", ver2, (uint32_t)sizeof(ver2));
-+
-+	const uint8_t addr[] = {0xF2, 0x00, 0xD0, 0x00, 0x00, 0x90};
-+	ddv_himax_xfer(qup, "addr", addr, (uint32_t)sizeof(addr));
-+
-+	const uint8_t dir[] = {0xF2, 0x0C, 0x00};
-+	ddv_himax_xfer(qup, "dir", dir, (uint32_t)sizeof(dir));
-+
-+	const uint8_t rd[] = {0xF3, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00};
-+	ddv_himax_xfer(qup, "read_id", rd, (uint32_t)sizeof(rd));
++	ddv_hx_xfer(qup, "ver1", 0, ver1, 4);
++	ddv_hx_xfer(qup, "ver2", 0, ver2, 4);
++	
++	/* Try Mode 3 just in case DT is wrong */
++	ddv_hx_xfer(qup, "ver1_m3", 1, ver1, 4);
++	ddv_hx_xfer(qup, "ver2_m3", 1, ver2, 4);
 +}
++
++static void
++ddv_ft_xfer(vm_offset_t qup, const char *name, const uint8_t *tx, uint32_t len)
++{
++	uint8_t rx[16] = {0};
++	int rc = qup_spi_xfer(qup, 0, 1, 0, tx, rx, len);
++	printf("DDV TOUCH FT %s rc=%d tx=", name, rc);
++	for (uint32_t i = 0; i < len; i++) printf("%02x ", tx[i]);
++	printf(" rx=");
++	for (uint32_t i = 0; i < len; i++) printf("%02x ", rx[i]);
++	printf("\n");
++}
++
++static void
++ddv_ft_probe(vm_offset_t qup)
++{
++	const uint8_t status[] = {0x05, 0x00};
++	ddv_ft_xfer(qup, "status", status, 2);
++	
++	const uint8_t unlock[] = {0xC0, 0x01, 0x55};
++	ddv_ft_xfer(qup, "unlock", unlock, 3);
++	
++	const uint8_t boot_id[] = {0xC0, 0x81, 0x90};
++	ddv_ft_xfer(qup, "boot_id", boot_id, 3);
++	
++	const uint8_t status2[] = {0x05, 0x00};
++	ddv_ft_xfer(qup, "status2", status2, 2);
++	
++	const uint8_t read[] = {0x3F, 0x00, 0x00, 0x00, 0x00};
++	ddv_ft_xfer(qup, "read", read, 5);
++}
++
 +static void
 +ddv_touch_thread(void *arg __unused, wait_result_t w __unused)
 +{
 +	uint32_t delay_s = 15, rstwait = 120, pin, io66;
 +	vm_offset_t gcc, tlmm, qup;
 +	int rst, k;
-+	static const uint8_t ft_id8[6] = { 0xa3, 0x00, 0x00, 0x00, 0x00, 0x00 };
-+	static const uint8_t ft_id16[6] = { 0x80, 0x00, 0xa3, 0x00, 0x00, 0x00 };
-+	static const uint8_t hx_id[6] = { 0xf3, 0x00, 0x00, 0x00, 0x00, 0x00 };
 +
 +	(void)PE_parse_boot_argn("ddvtouchdelay", &delay_s, sizeof(delay_s));
 +	printf("DDV TOUCH: waiting %us before BLSP1 QUP4 SPI probe\n", delay_s);
@@ -334,14 +344,8 @@ new file mode 100644
 +		ddv_sleep_ms(20);
 +	}
 +
-+	/*
-+	 * spi_4_active muxes ONE CS (gpio14); CS_SELECT(1) drives nothing.
-+	 * Sweep both chip framings on CS0, keep one CS1 canary as proof.
-+	 */
-+	ddv_himax_probe(qup);
-+	/* Keep FT and CS1 canary for completeness */
-+	ddv_probe(qup, "FT id8", 0, 1, ft_id8);
-+	ddv_probe(qup, "CS1 canary", 1, 1, ft_id8);
++	ddv_hx_probe(qup);
++	ddv_ft_probe(qup);
 +}
 +
 +void
