@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,342 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
 + * Opt-in: ddvtouch=1, ddvtouchdelay=<s> (15), ddvtouchrst=1,
@@ -243,6 +243,43 @@ new file mode 100644
 +}
 +
 +static void
++ddv_himax_xfer(vm_offset_t qup, const char *name, const uint8_t *tx, uint32_t len)
++{
++	uint8_t rx[16] = {0};
++	int rc = qup_spi_xfer(qup, 0, 0, tx, rx, len);
++	printf("DDV TOUCH HX %s rc=%d tx=", name, rc);
++	for (uint32_t i = 0; i < len; i++) printf("%02x ", tx[i]);
++	printf(" rx=");
++	for (uint32_t i = 0; i < len; i++) printf("%02x ", rx[i]);
++	printf("\n");
++}
++
++static void
++ddv_himax_probe(vm_offset_t qup)
++{
++	const uint8_t wake[] = {0xF3, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00};
++	ddv_himax_xfer(qup, "wake", wake, (uint32_t)sizeof(wake));
++
++	const uint8_t cfg1[] = {0xF2, 0x13, 0x31};
++	const uint8_t cfg2[] = {0xF2, 0x0D, 0x10};
++	ddv_himax_xfer(qup, "cfg1", cfg1, (uint32_t)sizeof(cfg1));
++	ddv_himax_xfer(qup, "cfg2", cfg2, (uint32_t)sizeof(cfg2));
++
++	const uint8_t ver1[] = {0xF3, 0x13, 0x00, 0x00};
++	const uint8_t ver2[] = {0xF3, 0x0D, 0x00, 0x00};
++	ddv_himax_xfer(qup, "ver1", ver1, (uint32_t)sizeof(ver1));
++	ddv_himax_xfer(qup, "ver2", ver2, (uint32_t)sizeof(ver2));
++
++	const uint8_t addr[] = {0xF2, 0x00, 0xD0, 0x00, 0x00, 0x90};
++	ddv_himax_xfer(qup, "addr", addr, (uint32_t)sizeof(addr));
++
++	const uint8_t dir[] = {0xF2, 0x0C, 0x00};
++	ddv_himax_xfer(qup, "dir", dir, (uint32_t)sizeof(dir));
++
++	const uint8_t rd[] = {0xF3, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00};
++	ddv_himax_xfer(qup, "read_id", rd, (uint32_t)sizeof(rd));
++}
++static void
 +ddv_touch_thread(void *arg __unused, wait_result_t w __unused)
 +{
 +	uint32_t delay_s = 15, rstwait = 120, pin, io66;
@@ -301,9 +338,9 @@ new file mode 100644
 +	 * spi_4_active muxes ONE CS (gpio14); CS_SELECT(1) drives nothing.
 +	 * Sweep both chip framings on CS0, keep one CS1 canary as proof.
 +	 */
++	ddv_himax_probe(qup);
++	/* Keep FT and CS1 canary for completeness */
 +	ddv_probe(qup, "FT id8", 0, 1, ft_id8);
-+	ddv_probe(qup, "FT id16", 0, 1, ft_id16);
-+	ddv_probe(qup, "HX id", 0, 0, hx_id);
 +	ddv_probe(qup, "CS1 canary", 1, 1, ft_id8);
 +}
 +
