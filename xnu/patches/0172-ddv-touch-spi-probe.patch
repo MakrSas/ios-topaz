@@ -13,10 +13,11 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,329 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
-+ * Opt-in: ddvtouch=1, ddvtouchdelay=<s> (15), ddvtouchrst=1, ddvtouchrstwait=<ms> (120).
++ * Target: FocalTech FT8719 (TWRP kernel binds focaltech,fts / fts_* driver).
++ * Opt-in: ddvtouch=1, ddvtouchdelay=<s>, ddvtouchrst=1, ddvtouchrstwait=<ms>.
 + */
 +#include <kern/clock.h>
 +#include <kern/thread.h>
@@ -67,7 +68,6 @@ new file mode 100644
 +#define SPI_ERROR_FLAGS_EN	0x030cu
 +
 +#define QUP_CONFIG_SPI_MODE	(1u << 8)
-+#define QUP_CONFIG_CLOCK_AUTO_GATE	(1u << 13)
 +#define QUP_STATE_VALID		(1u << 2)
 +#define QUP_STATE_RESET		0u
 +#define QUP_STATE_RUN		1u
@@ -78,7 +78,6 @@ new file mode 100644
 +#define QUP_OP_IN_SERVICE	(1u << 9)
 +#define QUP_OP_IN_FIFO_NOT_EMPTY	(1u << 5)
 +#define SPI_IO_C_FORCE_CS	(1u << 11)
-+#define SPI_IO_C_CLK_IDLE_HIGH	(1u << 10)
 +#define SPI_IO_C_CS_SELECT(x)	(((uint32_t)(x) & 3u) << 2)
 +#define SPI_IO_C_NO_TRI_STATE	(1u << 0)
 +
@@ -147,16 +146,34 @@ new file mode 100644
 +	    rd32(gcc, GCC_QUP4_SPI_CMD_RCGR), rd32(gcc, GCC_QUP4_SPI_CFG_RCGR));
 +}
 +
-+static int
-+qup_spi_xfer(vm_offset_t qup, uint32_t cs, int cpha, int cpol, const uint8_t *tx, uint8_t *rx, uint32_t len)
++/* CS0 active-low via FORCE_CS. FORCE_CS lives in SPI_IO_CONTROL, independent
++ * of the QUP state machine, so it holds CS low across RESET/RUN transitions. */
++static void
++fts_cs_assert(vm_offset_t qup)
 +{
-+	uint32_t i, op, iomode, qcfg, ioc, got, ob, ib, ofifo, ififo, qerr, serr;
-+	int t, rc;
++	wr32(qup, SPI_IO_CONTROL,
++	    SPI_IO_C_NO_TRI_STATE | SPI_IO_C_FORCE_CS | SPI_IO_C_CS_SELECT(0));
++}
 +
-+	rc = 0;
++static void
++fts_cs_deassert(vm_offset_t qup)
++{
++	wr32(qup, SPI_IO_CONTROL, SPI_IO_C_NO_TRI_STATE | SPI_IO_C_CS_SELECT(0));
++}
++
++/* Full-duplex shift, SPI mode 1 (CPOL=0, CPHA=1). Does NOT manage CS; the
++ * caller holds CS via FORCE_CS so packages can span multiple shifts. */
++static int
++qup_spi_shift(vm_offset_t qup, const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	uint32_t i, op, iomode, qcfg, got;
++	int t, rc = 0;
++
 +	got = 0;
 +	for (i = 0; i < len; i++)
 +		rx[i] = 0;
++	if (len == 0)
++		return 0;
 +
 +	if (qup_set_state(qup, QUP_STATE_RESET) != 0)
 +		return -1;
@@ -170,35 +187,25 @@ new file mode 100644
 +	iomode = rd32(qup, QUP_IO_M_MODES);
 +	iomode &= ~((1u << 15) | (1u << 14) | (3u << 12) | (3u << 10));
 +	wr32(qup, QUP_IO_M_MODES, iomode);
-+	ob = (iomode & 3u) ? (iomode & 3u) * 16u : 4u;
-+	ib = ((iomode >> 5) & 3u) ? ((iomode >> 5) & 3u) * 16u : 4u;
-+	ofifo = (ob * (2u << ((iomode >> 2) & 7u))) / 4u;
-+	ififo = (ib * (2u << ((iomode >> 7) & 7u))) / 4u;
-+	if (len > ofifo || len > ififo) {
-+		printf("DDV TOUCH: cs=%u len=%u exceeds fifo out=%u in=%u\n", cs, len, ofifo, ififo);
-+		return -7;
-+	}
 +
 +	qcfg = rd32(qup, QUP_CONFIG);
-+	qcfg &= ~(QUP_CONFIG_CLOCK_AUTO_GATE | (1u << 7) | (1u << 6) | 0x1fu);
++	qcfg &= ~((1u << 13) | (1u << 7) | (1u << 6) | 0x1fu);
 +	qcfg |= QUP_CONFIG_SPI_MODE | 7u;
 +	wr32(qup, QUP_CONFIG, qcfg);
-+	wr32(qup, SPI_CONFIG, cpha ? 0u : (1u << 9));
++	wr32(qup, SPI_CONFIG, 0u);	/* CPHA=1 -> no INPUT_FIRST */
 +	wr32(qup, QUP_MX_WRITE_CNT, len);
 +	wr32(qup, QUP_MX_READ_CNT, len);
 +	wr32(qup, QUP_MX_OUTPUT_CNT, 0);
 +	wr32(qup, QUP_MX_INPUT_CNT, 0);
 +
-+	ioc = SPI_IO_C_NO_TRI_STATE | SPI_IO_C_FORCE_CS | SPI_IO_C_CS_SELECT(cs);
-+	if (cpol)
-+		ioc |= SPI_IO_C_CLK_IDLE_HIGH;
-+	wr32(qup, SPI_IO_CONTROL, ioc);
-+
-+	if (qup_set_state(qup, QUP_STATE_RUN) != 0) { rc = -2; goto out; }
-+	if (qup_set_state(qup, QUP_STATE_PAUSE) != 0) { rc = -4; goto out; }
++	if (qup_set_state(qup, QUP_STATE_RUN) != 0)
++		return -2;
++	if (qup_set_state(qup, QUP_STATE_PAUSE) != 0)
++		return -4;
 +	for (i = 0; i < len; i++)
 +		wr32(qup, QUP_OUTPUT_FIFO, (uint32_t)tx[i] << 24);
-+	if (qup_set_state(qup, QUP_STATE_RUN) != 0) { rc = -5; goto out; }
++	if (qup_set_state(qup, QUP_STATE_RUN) != 0)
++		return -5;
 +
 +	for (t = 0; t < 20000 && got < len; t++) {
 +		op = rd32(qup, QUP_OPERATIONAL);
@@ -216,80 +223,69 @@ new file mode 100644
 +	}
 +	if (got < len)
 +		rc = -3;
-+	qerr = rd32(qup, QUP_ERROR_FLAGS);
-+	serr = rd32(qup, SPI_ERROR_FLAGS);
-+	if (qerr != 0 || serr != 0)
-+		rc = -6;
-+	printf("DDV TOUCH: xfer cs=%u op=0x%x err=0x%x spi_err=0x%x got=%u/%u\n",
-+	    cs, rd32(qup, QUP_OPERATIONAL), qerr, serr, got, len);
-+out:
-+	wr32(qup, SPI_IO_CONTROL, SPI_IO_C_NO_TRI_STATE | SPI_IO_C_CS_SELECT(cs));
-+	(void)qup_set_state(qup, QUP_STATE_RESET);
++	return rc;
++}
++
++/* One FocalTech package: assert CS, send byte0, hold CS + pause 30us,
++ * send/read the rest, deassert CS. rx[i] lines up with tx[i]. */
++static int
++fts_package(vm_offset_t qup, const uint8_t *tx, uint32_t len, uint8_t *rx)
++{
++	int rc;
++
++	fts_cs_assert(qup);
++	rc = qup_spi_shift(qup, tx, rx, 1);
++	if (rc == 0) {
++		delay(30);	/* intra-package pause, CS held low */
++		if (len > 1)
++			rc = qup_spi_shift(qup, tx + 1, rx + 1, len - 1);
++	}
++	fts_cs_deassert(qup);
 +	return rc;
 +}
 +
 +static void
-+ddv_hx_xfer(vm_offset_t qup, const char *name, int cpol, const uint8_t *tx, uint32_t len)
++fts_probe(vm_offset_t qup)
 +{
-+	uint8_t rx[16] = {0};
-+	int rc = qup_spi_xfer(qup, 0, 0, cpol, tx, rx, len);
-+	printf("DDV TOUCH HX %s (mode%d) rc=%d tx=", name, cpol ? 3 : 0, rc);
-+	for (uint32_t i = 0; i < len; i++) printf("%02x ", tx[i]);
-+	printf(" rx=");
-+	for (uint32_t i = 0; i < len; i++) printf("%02x ", rx[i]);
-+	printf("\n");
-+}
++	uint8_t rx[16];
++	static const uint8_t st[]       = { 0x05, 0x00 };
++	static const uint8_t unlock[]   = { 0xC0, 0x01, 0x55 };
++	static const uint8_t bootid[]   = { 0xC0, 0x81, 0x90 };
++	static const uint8_t rd5[]      = { 0x3F, 0x00, 0x00, 0x00, 0x00 };
++	static const uint8_t cmd_a3[]   = { 0xC0, 0xA3, 0xA3, 0x00, 0x01 };
++	static const uint8_t cmd_9f[]   = { 0xC0, 0xA3, 0x9F, 0x00, 0x01 };
++	static const uint8_t rd4[]      = { 0x3F, 0x00, 0x00, 0x00 };
 +
-+static void
-+ddv_hx_probe(vm_offset_t qup)
-+{
-+	const uint8_t wake[] = {0xF3, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00};
-+	ddv_hx_xfer(qup, "wake", 0, wake, 7);
-+	
-+	const uint8_t cfg1[] = {0xF2, 0x13, 0x31};
-+	const uint8_t cfg2[] = {0xF2, 0x0D, 0x10};
-+	ddv_hx_xfer(qup, "cfg1", 0, cfg1, 3);
-+	ddv_hx_xfer(qup, "cfg2", 0, cfg2, 3);
-+	
-+	const uint8_t ver1[] = {0xF3, 0x13, 0x00, 0x00};
-+	const uint8_t ver2[] = {0xF3, 0x0D, 0x00, 0x00};
-+	ddv_hx_xfer(qup, "ver1", 0, ver1, 4);
-+	ddv_hx_xfer(qup, "ver2", 0, ver2, 4);
-+	
-+	/* Try Mode 3 just in case DT is wrong */
-+	ddv_hx_xfer(qup, "ver1_m3", 1, ver1, 4);
-+	ddv_hx_xfer(qup, "ver2_m3", 1, ver2, 4);
-+}
++	/* --- bootloader identification path --- */
++	fts_package(qup, st, 2, rx);
++	printf("DDV FTS boot-status  rx=%02x %02x\n", rx[0], rx[1]);
 +
-+static void
-+ddv_ft_xfer(vm_offset_t qup, const char *name, const uint8_t *tx, uint32_t len)
-+{
-+	uint8_t rx[16] = {0};
-+	int rc = qup_spi_xfer(qup, 0, 1, 0, tx, rx, len);
-+	printf("DDV TOUCH FT %s rc=%d tx=", name, rc);
-+	for (uint32_t i = 0; i < len; i++) printf("%02x ", tx[i]);
-+	printf(" rx=");
-+	for (uint32_t i = 0; i < len; i++) printf("%02x ", rx[i]);
-+	printf("\n");
-+}
++	fts_package(qup, unlock, 3, rx);
++	printf("DDV FTS unlock       rx=%02x %02x %02x\n", rx[0], rx[1], rx[2]);
++	ddv_sleep_ms(12);
 +
-+static void
-+ddv_ft_probe(vm_offset_t qup)
-+{
-+	const uint8_t status[] = {0x05, 0x00};
-+	ddv_ft_xfer(qup, "status", status, 2);
-+	
-+	const uint8_t unlock[] = {0xC0, 0x01, 0x55};
-+	ddv_ft_xfer(qup, "unlock", unlock, 3);
-+	
-+	const uint8_t boot_id[] = {0xC0, 0x81, 0x90};
-+	ddv_ft_xfer(qup, "boot_id", boot_id, 3);
-+	
-+	const uint8_t status2[] = {0x05, 0x00};
-+	ddv_ft_xfer(qup, "status2", status2, 2);
-+	
-+	const uint8_t read[] = {0x3F, 0x00, 0x00, 0x00, 0x00};
-+	ddv_ft_xfer(qup, "read", read, 5);
++	fts_package(qup, bootid, 3, rx);
++	printf("DDV FTS bootid-cmd   rx=%02x %02x %02x\n", rx[0], rx[1], rx[2]);
++
++	fts_package(qup, st, 2, rx);
++	printf("DDV FTS boot-status2 rx=%02x %02x\n", rx[0], rx[1]);
++
++	fts_package(qup, rd5, 5, rx);
++	printf("DDV FTS BOOTID=%02x%02x (rx=%02x %02x %02x %02x %02x)\n",
++	    rx[1], rx[2], rx[0], rx[1], rx[2], rx[3], rx[4]);
++
++	/* --- application register path: chip ID high 0xA3, low 0x9F --- */
++	fts_package(qup, cmd_a3, 5, rx);
++	fts_package(qup, st, 2, rx);
++	fts_package(qup, rd4, 4, rx);
++	printf("DDV FTS regA3=0x%02x (rx=%02x %02x %02x %02x)\n",
++	    rx[1], rx[0], rx[1], rx[2], rx[3]);
++
++	fts_package(qup, cmd_9f, 5, rx);
++	fts_package(qup, st, 2, rx);
++	fts_package(qup, rd4, 4, rx);
++	printf("DDV FTS reg9F=0x%02x (rx=%02x %02x %02x %02x)\n",
++	    rx[1], rx[0], rx[1], rx[2], rx[3]);
 +}
 +
 +static void
@@ -297,7 +293,7 @@ new file mode 100644
 +{
 +	uint32_t delay_s = 15, rstwait = 120, pin, io66;
 +	vm_offset_t gcc, tlmm, qup;
-+	int rst, k;
++	int rst;
 +
 +	(void)PE_parse_boot_argn("ddvtouchdelay", &delay_s, sizeof(delay_s));
 +	printf("DDV TOUCH: waiting %us before BLSP1 QUP4 SPI probe\n", delay_s);
@@ -310,12 +306,6 @@ new file mode 100644
 +		printf("DDV TOUCH: ml_io_map failed\n");
 +		return;
 +	}
-+
-+	printf("DDV TOUCH: pre TLMM g12=0x%x g13=0x%x g14=0x%x g15=0x%x g66=0x%x/0x%x g67=0x%x/0x%x\n",
-+	    rd32(tlmm, TLMM_CFG(12)), rd32(tlmm, TLMM_CFG(13)),
-+	    rd32(tlmm, TLMM_CFG(14)), rd32(tlmm, TLMM_CFG(15)),
-+	    rd32(tlmm, TLMM_CFG(66)), rd32(tlmm, TLMM_IO(66)),
-+	    rd32(tlmm, TLMM_CFG(67)), rd32(tlmm, TLMM_IO(67)));
 +
 +	ddv_enable_spi_clocks(gcc);
 +	for (pin = 12; pin <= 15; pin++) {
@@ -338,14 +328,7 @@ new file mode 100644
 +		ddv_sleep_ms(rstwait);
 +	}
 +
-+	for (k = 0; k < 6; k++) {
-+		printf("DDV TOUCH: intpoll[%d] g67=%u g13=%u\n", k,
-+		    rd32(tlmm, TLMM_IO(67)) & 1u, rd32(tlmm, TLMM_IO(13)) & 1u);
-+		ddv_sleep_ms(20);
-+	}
-+
-+	ddv_hx_probe(qup);
-+	ddv_ft_probe(qup);
++	fts_probe(qup);
 +}
 +
 +void
