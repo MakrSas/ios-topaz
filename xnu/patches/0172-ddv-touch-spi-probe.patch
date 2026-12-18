@@ -13,7 +13,7 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,361 @@
 +/*
 + * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
 + * Target: FocalTech FT8719 (TWRP kernel binds focaltech,fts / fts_* driver).
@@ -132,7 +132,7 @@ new file mode 100644
 +{
 +	int i;
 +	wr32(gcc, GCC_BLSP1_AHB_VOTE, rd32(gcc, GCC_BLSP1_AHB_VOTE) | GCC_BLSP1_AHB_BIT);
-+	for (i = 0; i < 100 && (rd32(gcc, GCC_BLSP1_AHB_HALT) & GCC_BLSP1_AHB_BIT) != 0; i++)
++	for (i = 0; i < 100 && (rd32(gcc, GCC_BLSP1_AHB_HALT) & (1u << 31)) != 0; i++)
 +		delay(10);
 +	wr32(gcc, GCC_QUP4_SPI_CFG_RCGR, 7u);
 +	wr32(gcc, GCC_QUP4_SPI_CMD_RCGR, 1u);
@@ -207,7 +207,7 @@ new file mode 100644
 +	if (qup_set_state(qup, QUP_STATE_RUN) != 0)
 +		return -5;
 +
-+	for (t = 0; t < 20000 && got < len; t++) {
++	for (t = 0; t < 20000; t++) {
 +		op = rd32(qup, QUP_OPERATIONAL);
 +		if ((op & QUP_OP_IN_SERVICE) != 0) {
 +			wr32(qup, QUP_OPERATIONAL, QUP_OP_IN_SERVICE);
@@ -245,49 +245,81 @@ new file mode 100644
 +}
 +
 +static void
-+fts_probe(vm_offset_t qup)
++fts_dump_rd(vm_offset_t qup, const char *label, const uint8_t *cmd,
++    uint32_t cmdlen, uint32_t datalen)
 +{
-+	uint8_t rx[16];
-+	static const uint8_t st[]       = { 0x05, 0x00 };
-+	static const uint8_t unlock[]   = { 0xC0, 0x01, 0x55 };
-+	static const uint8_t bootid[]   = { 0xC0, 0x81, 0x90 };
-+	static const uint8_t rd5[]      = { 0x3F, 0x00, 0x00, 0x00, 0x00 };
-+	static const uint8_t cmd_a3[]   = { 0xC0, 0xA3, 0xA3, 0x00, 0x01 };
-+	static const uint8_t cmd_9f[]   = { 0xC0, 0xA3, 0x9F, 0x00, 0x01 };
-+	static const uint8_t rd4[]      = { 0x3F, 0x00, 0x00, 0x00 };
++	static const uint8_t st[] = { 0x05, 0xFF };
++	uint8_t st_rx[2] = { 0, 0 };
++	uint8_t tx[8], rx[8];
++	uint32_t i, tries, rlen = datalen + 3;
 +
-+	/* --- bootloader identification path --- */
-+	fts_package(qup, st, 2, rx);
-+	printf("DDV FTS boot-status  rx=%02x %02x\n", rx[0], rx[1]);
++	if (rlen > sizeof(rx))
++		return;
++	for (i = 0; i < sizeof(rx); i++) {
++		tx[i] = 0xFF;
++		rx[i] = 0;
++	}
++	tx[0] = 0x3F;
 +
-+	fts_package(qup, unlock, 3, rx);
-+	printf("DDV FTS unlock       rx=%02x %02x %02x\n", rx[0], rx[1], rx[2]);
-+	ddv_sleep_ms(12);
++	fts_package(qup, cmd, cmdlen, rx);
++	delay(150);
++	for (tries = 0; tries < 10; tries++) {
++		st_rx[0] = st_rx[1] = 0;
++		fts_package(qup, st, 2, st_rx);
++		delay(150);
++		if ((st_rx[1] & 0x80u) == 0)
++			break;
++	}
++	for (i = 0; i < sizeof(rx); i++)
++		rx[i] = 0;
++	fts_package(qup, tx, rlen, rx);
++	delay(150);
 +
-+	fts_package(qup, bootid, 3, rx);
-+	printf("DDV FTS bootid-cmd   rx=%02x %02x %02x\n", rx[0], rx[1], rx[2]);
-+
-+	fts_package(qup, st, 2, rx);
-+	printf("DDV FTS boot-status2 rx=%02x %02x\n", rx[0], rx[1]);
-+
-+	fts_package(qup, rd5, 5, rx);
-+	printf("DDV FTS BOOTID=%02x%02x (rx=%02x %02x %02x %02x %02x)\n",
-+	    rx[1], rx[2], rx[0], rx[1], rx[2], rx[3], rx[4]);
-+
-+	/* --- application register path: chip ID high 0xA3, low 0x9F --- */
-+	fts_package(qup, cmd_a3, 5, rx);
-+	fts_package(qup, st, 2, rx);
-+	fts_package(qup, rd4, 4, rx);
-+	printf("DDV FTS regA3=0x%02x (rx=%02x %02x %02x %02x)\n",
-+	    rx[1], rx[0], rx[1], rx[2], rx[3]);
-+
-+	fts_package(qup, cmd_9f, 5, rx);
-+	fts_package(qup, st, 2, rx);
-+	fts_package(qup, rd4, 4, rx);
-+	printf("DDV FTS reg9F=0x%02x (rx=%02x %02x %02x %02x)\n",
-+	    rx[1], rx[0], rx[1], rx[2], rx[3]);
++	printf("DDV FTS %-10s st=%02x %02x (t=%u) rx=", label, st_rx[0], st_rx[1], tries);
++	for (i = 0; i < rlen; i++)
++		printf("%s%02x", i ? " " : "", rx[i]);
++	printf("\n");
 +}
 +
++static void
++fts_probe(vm_offset_t qup)
++{
++	uint8_t rx[4];
++	uint32_t i;
++	static const uint8_t st[]        = { 0x05, 0xFF };
++	static const uint8_t unlock[]    = { 0xC0, 0x01, 0x55 };
++	static const uint8_t cmd_fw_a3[] = { 0xC0, 0xA3, 0xA3, 0x00, 0x01 };
++	static const uint8_t cmd_fw_9f[] = { 0xC0, 0xA3, 0x9F, 0x00, 0x01 };
++	static const uint8_t cmd_fw_a6[] = { 0xC0, 0xA3, 0xA6, 0x00, 0x01 };
++	static const uint8_t cmd_fw_00[] = { 0xC0, 0xA3, 0x00, 0x00, 0x03 };
++	static const uint8_t cmd_bt_d0[] = { 0xC0, 0xA1, 0xD0 };
++	static const uint8_t cmd_bt_db[] = { 0xC0, 0xA1, 0xDB };
++	static const uint8_t cmd_bt_90[] = { 0xC0, 0xA1, 0x90 };
++
++	/* Phase A: read state and IDs BEFORE sending 0x55 unlock */
++	rx[0] = rx[1] = 0;
++	fts_package(qup, st, 2, rx);
++	delay(150);
++	printf("DDV FTS pre-status rx=%02x %02x\n", rx[0], rx[1]);
++
++	fts_dump_rd(qup, "pre-fwA3", cmd_fw_a3, 5, 1);
++	fts_dump_rd(qup, "pre-fw9F", cmd_fw_9f, 5, 1);
++	fts_dump_rd(qup, "pre-fwA6", cmd_fw_a6, 5, 1);
++	fts_dump_rd(qup, "pre-fw00", cmd_fw_00, 5, 3);
++	fts_dump_rd(qup, "pre-btD0", cmd_bt_d0, 3, 1);
++
++	/* Phase B: boot unlock (0x55, 10 ms), then C0 A1 90 / 0xD0 / 0xDB */
++	for (i = 0; i < sizeof(rx); i++)
++		rx[i] = 0;
++	fts_package(qup, unlock, 3, rx);
++	delay(150);
++	printf("DDV FTS unlock     rx=%02x %02x %02x\n", rx[0], rx[1], rx[2]);
++	ddv_sleep_ms(10);
++
++	fts_dump_rd(qup, "bt-90", cmd_bt_90, 3, 2);
++	fts_dump_rd(qup, "bt-D0", cmd_bt_d0, 3, 1);
++	fts_dump_rd(qup, "bt-DB", cmd_bt_db, 3, 1);
++}
 +static void
 +ddv_touch_thread(void *arg __unused, wait_result_t w __unused)
 +{
