@@ -13,11 +13,18 @@ diff --git a/bsd/dev/sweet_ddv_touch.c b/bsd/dev/sweet_ddv_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_ddv_touch.c
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,725 @@
 +/*
-+ * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch probe.
-+ * Target: FocalTech FT8719 (TWRP kernel binds focaltech,fts / fts_* driver).
-+ * Opt-in: ddvtouch=1, ddvtouchdelay=<s>, ddvtouchrst=1, ddvtouchrstwait=<ms>.
++ * Nokia 7.2 (ddv / SDM660) BLSP1 QUP4 SPI touch driver (FocalTech FT8719).
++ * Opt-in boot-args:
++ *   ddvtouch=1             enable driver
++ *   ddvtouchdelay=<s>      startup delay (default 15)
++ *   ddvtouchrst=0|1        pulse gpio66 before probe (default 0)
++ *   ddvtouchrstwait=<ms>   wait after reset (default 120)
++ *   ddvtouchfw=<pa>        physical address of FT8719 PRAM image (set by mkpayload.py)
++ *   ddvtouchfwlen=<bytes>  byte length of FT8719 PRAM image
++ *   ddvtouchpoll=0|1       enter touch polling loop after FW start (default 1)
++ *   ddvtouchirq=0|1        gate SPI touch reads on active-low gpio67 (default 1)
 + */
 +#include <kern/clock.h>
 +#include <kern/thread.h>
@@ -29,6 +36,8 @@ new file mode 100644
 +#include <sys/systm.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_static_ptovirt(vm_offset_t paddr);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
 +
 +#define SDM660_GCC_PA		0x00100000u
 +#define SDM660_GCC_SZ		0x00094000u
@@ -76,13 +85,24 @@ new file mode 100644
 +#define QUP_OP_MAX_INPUT_DONE	(1u << 11)
 +#define QUP_OP_MAX_OUTPUT_DONE	(1u << 10)
 +#define QUP_OP_IN_SERVICE	(1u << 9)
++#define QUP_OP_OUT_SERVICE	(1u << 8)
++#define QUP_OP_OUT_FIFO_FULL	(1u << 6)
 +#define QUP_OP_IN_FIFO_NOT_EMPTY	(1u << 5)
 +#define SPI_IO_C_FORCE_CS	(1u << 11)
 +#define SPI_IO_C_CS_SELECT(x)	(((uint32_t)(x) & 3u) << 2)
 +#define SPI_IO_C_NO_TRI_STATE	(1u << 0)
 +
++#define FTS_PRAM_CHUNK_MAX	0x0ffcu
++#define FTS_TOUCH_DATA_LEN	79u	/* wire: 0x3F + 79 data + 2 LE CRC = 82 */
++#define FTS_MAX_FINGERS		10u
++
 +static bool ddv_touch_started;
 +static int ddv_touch_chan;
++static uint8_t g_fts_tx[84];
++static uint8_t g_fts_rx[84];
++static uint8_t g_fts_down[FTS_MAX_FINGERS];
++static int g_fts_lx[FTS_MAX_FINGERS];
++static int g_fts_ly[FTS_MAX_FINGERS];
 +
 +static inline uint32_t
 +rd32(vm_offset_t base, uint32_t off)
@@ -104,6 +124,36 @@ new file mode 100644
 +	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 +	(void)assert_wait_deadline(&ddv_touch_chan, THREAD_UNINT, deadline);
 +	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* CRC-16/MCRF4XX (poly 0x8408 reflected, init 0xFFFF, no final XOR). */
++static uint16_t
++fts_crc16(const uint8_t *buf, uint32_t len)
++{
++	uint16_t crc = 0xffffu;
++	uint32_t i, b;
++
++	for (i = 0; i < len; i++) {
++		crc ^= buf[i];
++		for (b = 0; b < 8u; b++)
++			crc = (crc & 1u) ? (uint16_t)((crc >> 1) ^ 0x8408u) : (uint16_t)(crc >> 1);
++	}
++	return crc;
++}
++
++/* PRAM firmware ECC-16 (poly 0x8408 reflected, init 0x0000, BE 16-bit words). */
++static uint16_t
++fts_ecc16(const uint8_t *buf, uint32_t len)
++{
++	uint16_t ecc = 0;
++	uint32_t i, b;
++
++	for (i = 0; i + 1u < len; i += 2u) {
++		ecc ^= (uint16_t)(((uint16_t)buf[i] << 8) | buf[i + 1u]);
++		for (b = 0; b < 16u; b++)
++			ecc = (ecc & 1u) ? (uint16_t)((ecc >> 1) ^ 0x8408u) : (uint16_t)(ecc >> 1);
++	}
++	return ecc;
 +}
 +
 +static int
@@ -146,8 +196,6 @@ new file mode 100644
 +	    rd32(gcc, GCC_QUP4_SPI_CMD_RCGR), rd32(gcc, GCC_QUP4_SPI_CFG_RCGR));
 +}
 +
-+/* CS0 active-low via FORCE_CS. FORCE_CS lives in SPI_IO_CONTROL, independent
-+ * of the QUP state machine, so it holds CS low across RESET/RUN transitions. */
 +static void
 +fts_cs_assert(vm_offset_t qup)
 +{
@@ -161,17 +209,23 @@ new file mode 100644
 +	wr32(qup, SPI_IO_CONTROL, SPI_IO_C_NO_TRI_STATE | SPI_IO_C_CS_SELECT(0));
 +}
 +
-+/* Full-duplex shift, SPI mode 1 (CPOL=0, CPHA=1). Does NOT manage CS; the
-+ * caller holds CS via FORCE_CS so packages can span multiple shifts. */
++/*
++ * Streaming full-duplex FIFO shift, SPI mode 1 (CPOL=0, CPHA=1).
++ * Handles arbitrary lengths up to 65535 bytes; rx may be NULL.
++ * Keeps (sent - got) < 32 to avoid overflowing the QUP RX FIFO.
++ */
 +static int
 +qup_spi_shift(vm_offset_t qup, const uint8_t *tx, uint8_t *rx, uint32_t len)
 +{
-+	uint32_t i, op, iomode, qcfg, got;
-+	int t, rc = 0;
++	const uint32_t done_mask = QUP_OP_MAX_INPUT_DONE | QUP_OP_MAX_OUTPUT_DONE;
++	const uint32_t svc_mask = QUP_OP_OUT_SERVICE | QUP_OP_IN_SERVICE;
++	uint32_t i, op, iomode, qcfg, sent = 0, got = 0, t;
++	int progressed;
 +
-+	got = 0;
-+	for (i = 0; i < len; i++)
-+		rx[i] = 0;
++	if (rx != NULL) {
++		for (i = 0; i < len; i++)
++			rx[i] = 0;
++	}
 +	if (len == 0)
 +		return 0;
 +
@@ -202,133 +256,414 @@ new file mode 100644
 +		return -2;
 +	if (qup_set_state(qup, QUP_STATE_PAUSE) != 0)
 +		return -4;
-+	for (i = 0; i < len; i++)
-+		wr32(qup, QUP_OUTPUT_FIFO, (uint32_t)tx[i] << 24);
++
++	while (sent < len && sent < 32u &&
++	    (rd32(qup, QUP_OPERATIONAL) & QUP_OP_OUT_FIFO_FULL) == 0)
++		wr32(qup, QUP_OUTPUT_FIFO, (uint32_t)tx[sent++] << 24);
++
 +	if (qup_set_state(qup, QUP_STATE_RUN) != 0)
 +		return -5;
 +
-+	for (t = 0; t < 20000; t++) {
++	for (t = 0; t < 100000u; t++) {
++		progressed = 0;
 +		op = rd32(qup, QUP_OPERATIONAL);
-+		if ((op & QUP_OP_IN_SERVICE) != 0) {
-+			wr32(qup, QUP_OPERATIONAL, QUP_OP_IN_SERVICE);
-+			while (got < len &&
-+			    (rd32(qup, QUP_OPERATIONAL) & QUP_OP_IN_FIFO_NOT_EMPTY) != 0)
-+				rx[got++] = (uint8_t)(rd32(qup, QUP_INPUT_FIFO) & 0xffu);
++		if ((op & svc_mask) != 0)
++			wr32(qup, QUP_OPERATIONAL, op & svc_mask);
++
++		while (got < len &&
++		    (rd32(qup, QUP_OPERATIONAL) & QUP_OP_IN_FIFO_NOT_EMPTY) != 0) {
++			uint8_t b = (uint8_t)(rd32(qup, QUP_INPUT_FIFO) & 0xffu);
++			if (rx != NULL)
++				rx[got] = b;
++			got++;
++			progressed = 1;
 +		}
-+		if (got == len &&
-+		    (rd32(qup, QUP_OPERATIONAL) & (QUP_OP_MAX_INPUT_DONE | QUP_OP_MAX_OUTPUT_DONE)) ==
-+		    (QUP_OP_MAX_INPUT_DONE | QUP_OP_MAX_OUTPUT_DONE))
-+			break;
-+		delay(5);
++		while (sent < len && (sent - got) < 32u &&
++		    (rd32(qup, QUP_OPERATIONAL) & QUP_OP_OUT_FIFO_FULL) == 0) {
++			wr32(qup, QUP_OUTPUT_FIFO, (uint32_t)tx[sent++] << 24);
++			progressed = 1;
++		}
++		if (sent == len && got == len &&
++		    (rd32(qup, QUP_OPERATIONAL) & done_mask) == done_mask)
++			return 0;
++		if (!progressed)
++			delay(5);
 +	}
-+	if (got < len)
-+		rc = -3;
-+	return rc;
++
++	printf("DDV TOUCH: shift timeout sent=%u got=%u len=%u op=0x%x qerr=0x%x serr=0x%x\n",
++	    sent, got, len, rd32(qup, QUP_OPERATIONAL),
++	    rd32(qup, QUP_ERROR_FLAGS), rd32(qup, SPI_ERROR_FLAGS));
++	return -3;
 +}
 +
-+/* One FocalTech package: assert CS, send byte0, hold CS + pause 30us,
-+ * send/read the rest, deassert CS. rx[i] lines up with tx[i]. */
 +static int
 +fts_package(vm_offset_t qup, const uint8_t *tx, uint32_t len, uint8_t *rx)
 +{
 +	int rc;
 +
++	if (len == 0)
++		return 0;
 +	fts_cs_assert(qup);
 +	rc = qup_spi_shift(qup, tx, rx, 1);
-+	if (rc == 0) {
-+		delay(30);	/* intra-package pause, CS held low */
-+		if (len > 1)
-+			rc = qup_spi_shift(qup, tx + 1, rx + 1, len - 1);
++	if (rc == 0 && len > 1u) {
++		delay(30);
++		rc = qup_spi_shift(qup, tx + 1, rx != NULL ? rx + 1 : NULL, len - 1u);
 +	}
 +	fts_cs_deassert(qup);
 +	return rc;
 +}
 +
-+static void
-+fts_dump_rd(vm_offset_t qup, const char *label, const uint8_t *cmd,
-+    uint32_t cmdlen, uint32_t datalen)
++static int
++fts_pram_chunk(vm_offset_t qup, const uint8_t *data, uint32_t len)
 +{
-+	static const uint8_t st[] = { 0x05, 0xFF };
-+	uint8_t st_rx[2] = { 0, 0 };
-+	uint8_t tx[8], rx[8];
-+	uint32_t i, tries, rlen = datalen + 3;
++	uint8_t cmd = 0x3fu;
++	int rc;
 +
-+	if (rlen > sizeof(rx))
-+		return;
-+	for (i = 0; i < sizeof(rx); i++) {
-+		tx[i] = 0xFF;
-+		rx[i] = 0;
++	fts_cs_assert(qup);
++	rc = qup_spi_shift(qup, &cmd, NULL, 1);
++	if (rc == 0 && len > 0) {
++		delay(30);
++		rc = qup_spi_shift(qup, data, NULL, len);
 +	}
-+	tx[0] = 0x3F;
-+
-+	fts_package(qup, cmd, cmdlen, rx);
-+	delay(150);
-+	for (tries = 0; tries < 10; tries++) {
-+		st_rx[0] = st_rx[1] = 0;
-+		fts_package(qup, st, 2, st_rx);
-+		delay(150);
-+		if ((st_rx[1] & 0x80u) == 0)
-+			break;
-+	}
-+	for (i = 0; i < sizeof(rx); i++)
-+		rx[i] = 0;
-+	fts_package(qup, tx, rlen, rx);
-+	delay(150);
-+
-+	printf("DDV FTS %-10s st=%02x %02x (t=%u) rx=", label, st_rx[0], st_rx[1], tries);
-+	for (i = 0; i < rlen; i++)
-+		printf("%s%02x", i ? " " : "", rx[i]);
-+	printf("\n");
++	fts_cs_deassert(qup);
++	return rc;
 +}
 +
-+static void
-+fts_probe(vm_offset_t qup)
++static int
++fts_wait_idle(vm_offset_t qup, int fw_mode, uint8_t st_out[2])
 +{
-+	uint8_t rx[4];
++	static const uint8_t st_cmd[2] = { 0x05u, 0xffu };
++	uint8_t want = fw_mode ? 0x01u : 0x00u;
++	uint32_t tries;
++	int rc;
++
++	for (tries = 0; tries < 200u; tries++) {
++		st_out[0] = st_out[1] = 0;
++		rc = fts_package(qup, st_cmd, 2, st_out);
++		delay((fw_mode && tries > 0) ? 50u : 150u);
++		if (rc != 0)
++			return rc;
++		if ((st_out[1] & 0x81u) == want)
++			return 0;
++	}
++	return -1;
++}
++
++static int
++fts_write_cmd(vm_offset_t qup, int fw_mode, const uint8_t *payload, uint32_t plen)
++{
++	uint8_t tx[16], st[2];
 +	uint32_t i;
-+	static const uint8_t st[]        = { 0x05, 0xFF };
-+	static const uint8_t unlock[]    = { 0xC0, 0x01, 0x55 };
-+	static const uint8_t cmd_fw_a3[] = { 0xC0, 0xA3, 0xA3, 0x00, 0x01 };
-+	static const uint8_t cmd_fw_9f[] = { 0xC0, 0xA3, 0x9F, 0x00, 0x01 };
-+	static const uint8_t cmd_fw_a6[] = { 0xC0, 0xA3, 0xA6, 0x00, 0x01 };
-+	static const uint8_t cmd_fw_00[] = { 0xC0, 0xA3, 0x00, 0x00, 0x03 };
-+	static const uint8_t cmd_bt_d0[] = { 0xC0, 0xA1, 0xD0 };
-+	static const uint8_t cmd_bt_db[] = { 0xC0, 0xA1, 0xDB };
-+	static const uint8_t cmd_bt_90[] = { 0xC0, 0xA1, 0x90 };
++	int rc;
 +
-+	/* Phase A: read state and IDs BEFORE sending 0x55 unlock */
-+	rx[0] = rx[1] = 0;
-+	fts_package(qup, st, 2, rx);
++	if (plen + 2u > sizeof(tx))
++		return -1;
++	rc = fts_wait_idle(qup, fw_mode, st);
++	if (rc != 0)
++		return rc;
++	tx[0] = 0xc0u;
++	tx[1] = (uint8_t)(plen & 0x1fu);
++	for (i = 0; i < plen; i++)
++		tx[2u + i] = payload[i];
++	rc = fts_package(qup, tx, plen + 2u, NULL);
 +	delay(150);
-+	printf("DDV FTS pre-status rx=%02x %02x\n", rx[0], rx[1]);
-+
-+	fts_dump_rd(qup, "pre-fwA3", cmd_fw_a3, 5, 1);
-+	fts_dump_rd(qup, "pre-fw9F", cmd_fw_9f, 5, 1);
-+	fts_dump_rd(qup, "pre-fwA6", cmd_fw_a6, 5, 1);
-+	fts_dump_rd(qup, "pre-fw00", cmd_fw_00, 5, 3);
-+	fts_dump_rd(qup, "pre-btD0", cmd_bt_d0, 3, 1);
-+
-+	/* Phase B: boot unlock (0x55, 10 ms), then C0 A1 90 / 0xD0 / 0xDB */
-+	for (i = 0; i < sizeof(rx); i++)
-+		rx[i] = 0;
-+	fts_package(qup, unlock, 3, rx);
-+	delay(150);
-+	printf("DDV FTS unlock     rx=%02x %02x %02x\n", rx[0], rx[1], rx[2]);
-+	ddv_sleep_ms(10);
-+
-+	fts_dump_rd(qup, "bt-90", cmd_bt_90, 3, 2);
-+	fts_dump_rd(qup, "bt-D0", cmd_bt_d0, 3, 1);
-+	fts_dump_rd(qup, "bt-DB", cmd_bt_db, 3, 1);
++	return rc;
 +}
++
++static int
++fts_read_checked(vm_offset_t qup, int fw_mode, const uint8_t *cmd,
++    uint32_t cmdlen, uint8_t *out, uint32_t datalen, uint8_t st_out[2])
++{
++	uint32_t i, rlen = datalen + 3u;
++	uint16_t calc, got;
++	int rc;
++
++	if (rlen > sizeof(g_fts_tx))
++		return -1;
++	if (cmd != NULL && cmdlen > 0) {
++		rc = fts_wait_idle(qup, fw_mode, st_out);
++		if (rc != 0)
++			return rc;
++		rc = fts_package(qup, cmd, cmdlen, NULL);
++		delay(150);
++		if (rc != 0)
++			return rc;
++	}
++	rc = fts_wait_idle(qup, fw_mode, st_out);
++	if (rc != 0)
++		return rc;
++
++	g_fts_tx[0] = 0x3fu;
++	for (i = 1; i < rlen; i++)
++		g_fts_tx[i] = 0xffu;
++	rc = fts_package(qup, g_fts_tx, rlen, g_fts_rx);
++	delay(fw_mode ? 50u : 150u);
++	if (rc != 0)
++		return rc;
++
++	if (out != NULL) {
++		for (i = 0; i < datalen; i++)
++			out[i] = g_fts_rx[1u + i];
++	}
++	calc = fts_crc16(g_fts_rx + 1, datalen);
++	got = (uint16_t)g_fts_rx[1u + datalen] | ((uint16_t)g_fts_rx[2u + datalen] << 8);
++	return (calc == got) ? 0 : -2;
++}
++
++static int
++fts_download_fw(vm_offset_t qup, const uint8_t *fw, uint32_t fw_file_len)
++{
++	static const uint8_t unlock_cmd[1] = { 0x55u };
++	static const uint8_t remap_cmd[1]  = { 0x08u };
++	static const uint8_t cmd_bt_90[3]  = { 0xc0u, 0xa1u, 0x90u };
++	static const uint8_t cmd_bt_ce[3]  = { 0xc0u, 0xa1u, 0xceu };
++	static const uint8_t cmd_bt_cd[3]  = { 0xc0u, 0xa1u, 0xcdu };
++	static const uint8_t cmd_fw_a3[5]  = { 0xc0u, 0xa3u, 0xa3u, 0x00u, 0x01u };
++	static const uint8_t cmd_fw_9f[5]  = { 0xc0u, 0xa3u, 0x9fu, 0x00u, 0x01u };
++	static const uint8_t cmd_fw_a6[5]  = { 0xc0u, 0xa3u, 0xa6u, 0x00u, 0x01u };
++	uint8_t st[2], buf[4], ae[6], cc[7];
++	uint32_t fw_len, fw_inv, off, chunk, chunks = 0, retry;
++	uint16_t host_ecc, tp_ecc;
++	int rc = -1;
++
++	if (fw_file_len < 0x120u) {
++		printf("DDV FTS: fw image too small (%u)\n", fw_file_len);
++		return -1;
++	}
++	fw_len = ((uint32_t)fw[0x100] << 8) | fw[0x101];
++	fw_inv = ((uint32_t)fw[0x102] << 8) | fw[0x103];
++	if ((fw_len + fw_inv) != 0xffffu || fw_len < 0x120u ||
++	    fw_len > 0x10000u || fw_len > fw_file_len) {
++		printf("DDV FTS: bad fw header len=%u inv=0x%x file=%u\n",
++		    fw_len, fw_inv, fw_file_len);
++		return -1;
++	}
++	host_ecc = fts_ecc16(fw, fw_len);
++	printf("DDV FTS: PRAM fw len=%u host_ecc=0x%04x\n", fw_len, host_ecc);
++
++	for (retry = 0; retry < 3u; retry++) {
++		rc = fts_write_cmd(qup, 0, unlock_cmd, 1);
++		if (rc != 0)
++			continue;
++		ddv_sleep_ms(8);
++		buf[0] = buf[1] = 0;
++		rc = fts_read_checked(qup, 0, cmd_bt_90, 3, buf, 2, st);
++		if (rc == 0 && buf[0] == 0x87u && buf[1] == 0x19u)
++			break;
++		printf("DDV FTS: bootid retry %u rc=%d id=%02x %02x st=%02x %02x\n",
++		    retry, rc, buf[0], buf[1], st[0], st[1]);
++	}
++	if (retry == 3u)
++		return -1;
++
++	for (off = 0; off < fw_len; off += chunk) {
++		chunk = fw_len - off;
++		if (chunk > FTS_PRAM_CHUNK_MAX)
++			chunk = FTS_PRAM_CHUNK_MAX;
++		ae[0] = 0xaeu;
++		ae[1] = (uint8_t)(off >> 16);
++		ae[2] = (uint8_t)(off >> 8);
++		ae[3] = (uint8_t)(off & 0xffu);
++		ae[4] = (uint8_t)(chunk >> 8);
++		ae[5] = (uint8_t)(chunk & 0xffu);
++
++		rc = fts_write_cmd(qup, 0, ae, 6);
++		if (rc != 0) {
++			printf("DDV FTS: AE hdr fail off=%u rc=%d\n", off, rc);
++			return rc;
++		}
++		rc = fts_wait_idle(qup, 0, st);
++		if (rc != 0) {
++			printf("DDV FTS: idle fail before chunk off=%u st=%02x %02x\n",
++			    off, st[0], st[1]);
++			return rc;
++		}
++		rc = fts_pram_chunk(qup, fw + off, chunk);
++		if (rc != 0) {
++			printf("DDV FTS: chunk fail off=%u len=%u rc=%d\n", off, chunk, rc);
++			return rc;
++		}
++		chunks++;
++		ddv_sleep_ms(3);
++	}
++	printf("DDV FTS: wrote %u bytes in %u chunks\n", fw_len, chunks);
++
++	cc[0] = 0xccu;
++	cc[1] = cc[2] = cc[3] = cc[4] = 0;
++	cc[5] = (uint8_t)(fw_len >> 8);
++	cc[6] = (uint8_t)(fw_len & 0xffu);
++	rc = fts_write_cmd(qup, 0, cc, 7);
++	if (rc != 0) {
++		printf("DDV FTS: CC cmd fail rc=%d\n", rc);
++		return rc;
++	}
++	ddv_sleep_ms(3);
++
++	for (retry = 0; retry < 100u; retry++) {
++		buf[0] = 0xffu;
++		rc = fts_read_checked(qup, 0, cmd_bt_ce, 3, buf, 1, st);
++		if (rc == 0 && buf[0] == 0x00u)
++			break;
++		ddv_sleep_ms(1);
++	}
++	if (retry == 100u) {
++		printf("DDV FTS: CE poll timeout last=%02x rc=%d st=%02x %02x\n",
++		    buf[0], rc, st[0], st[1]);
++		return -1;
++	}
++
++	buf[0] = buf[1] = 0;
++	rc = fts_read_checked(qup, 0, cmd_bt_cd, 3, buf, 2, st);
++	tp_ecc = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
++	printf("DDV FTS: ecc tp=0x%04x host=0x%04x (rc=%d)\n", tp_ecc, host_ecc, rc);
++	if (rc != 0 || tp_ecc != host_ecc)
++		return -1;
++
++	rc = fts_write_cmd(qup, 0, remap_cmd, 1);
++	if (rc != 0) {
++		printf("DDV FTS: remap 0x08 fail rc=%d\n", rc);
++		return rc;
++	}
++	printf("DDV FTS: PRAM started (0x08), waiting 60 ms\n");
++	ddv_sleep_ms(60);
++
++	for (retry = 0; retry < 10u; retry++) {
++		buf[0] = 0;
++		rc = fts_read_checked(qup, 1, cmd_fw_a3, 5, buf, 1, st);
++		if (rc == 0 && buf[0] == 0x87u)
++			break;
++		printf("DDV FTS: fw ready retry %u rc=%d a3=0x%02x st=%02x %02x\n",
++		    retry, rc, buf[0], st[0], st[1]);
++		ddv_sleep_ms(20);
++	}
++	if (retry == 10u)
++		return -1;
++
++	buf[1] = buf[2] = 0;
++	(void)fts_read_checked(qup, 1, cmd_fw_9f, 5, &buf[1], 1, st);
++	(void)fts_read_checked(qup, 1, cmd_fw_a6, 5, &buf[2], 1, st);
++	printf("DDV FTS: FW UP! id=%02x%02x ver=0x%02x st=%02x %02x\n",
++	    buf[0], buf[1], buf[2], st[0], st[1]);
++	return 0;
++}
++
++static void
++fts_poll_touch(vm_offset_t qup, vm_offset_t tlmm)
++{
++	uint8_t data[FTS_TOUCH_DATA_LEN], st[2];
++	uint8_t present[FTS_MAX_FINGERS];
++	int px[FTS_MAX_FINGERS], py[FTS_MAX_FINGERS];
++	uint32_t use_irq = 1, crc_err = 0, hdr_err = 0, spi_err = 0, ev_log = 0;
++	uint32_t n, base, pnum, ev, id, sleep_ms;
++	int rc;
++
++	(void)PE_parse_boot_argn("ddvtouchirq", &use_irq, sizeof(use_irq));
++	printf("DDV FTS: polling touch (use_irq=%u cfg67=0x%x io67=0x%x)\n",
++	    use_irq, rd32(tlmm, TLMM_CFG(67)), rd32(tlmm, TLMM_IO(67)));
++
++	for (;;) {
++		sleep_ms = use_irq ? 4u : 10u;
++		if (use_irq && (rd32(tlmm, TLMM_IO(67)) & 1u) != 0) {
++			ddv_sleep_ms(sleep_ms);
++			continue;
++		}
++		rc = fts_read_checked(qup, 1, NULL, 0, data, FTS_TOUCH_DATA_LEN, st);
++		if (rc == -1) {
++			spi_err++;
++			if (spi_err <= 5u || (spi_err % 100u) == 0)
++				printf("DDV FTS: touch spi_err=%u st=%02x %02x\n",
++				    spi_err, st[0], st[1]);
++			ddv_sleep_ms(10);
++			continue;
++		}
++		if (rc == -2) {
++			crc_err++;
++			if (crc_err <= 5u || (crc_err % 100u) == 0)
++				printf("DDV FTS: touch crc_err=%u rx=%02x %02x %02x %02x %02x %02x %02x %02x .. %02x %02x %02x %02x\n",
++				    crc_err, g_fts_rx[0], g_fts_rx[1], g_fts_rx[2], g_fts_rx[3],
++				    g_fts_rx[4], g_fts_rx[5], g_fts_rx[6], g_fts_rx[7],
++				    g_fts_rx[78], g_fts_rx[79], g_fts_rx[80], g_fts_rx[81]);
++			ddv_sleep_ms(10);
++			continue;
++		}
++		if ((data[0] & 0xf0u) != 0x90u || data[1] == 0xefu) {
++			hdr_err++;
++			if (hdr_err <= 5u || (hdr_err % 100u) == 0)
++				printf("DDV FTS: touch hdr_err=%u d0=%02x d1=%02x\n",
++				    hdr_err, data[0], data[1]);
++			ddv_sleep_ms(10);
++			continue;
++		}
++		pnum = data[1] & 0x0fu;
++		if (pnum == 0x0fu) {
++			ddv_sleep_ms(sleep_ms);
++			continue;
++		}
++
++		for (id = 0; id < FTS_MAX_FINGERS; id++) {
++			present[id] = 0;
++			px[id] = py[id] = 0;
++		}
++		if (pnum > 0) {
++			for (n = 0; n < FTS_MAX_FINGERS; n++) {
++				base = 2u + 6u * n;
++				ev = (uint32_t)(data[base] >> 6);
++				id = (uint32_t)(data[base + 2u] >> 4);
++				if (id >= FTS_MAX_FINGERS)
++					continue;
++				if (ev == 0u || ev == 2u) {
++					present[id] = 1;
++					px[id] = ((int)(data[base] & 0x0fu) << 8) | (int)data[base + 1u];
++					py[id] = ((int)(data[base + 2u] & 0x0fu) << 8) | (int)data[base + 3u];
++				} else if (ev == 1u) {
++					present[id] = 0;
++				}
++			}
++		}
++
++		for (id = 0; id < FTS_MAX_FINGERS; id++) {
++			if (present[id]) {
++				if (!g_fts_down[id] || px[id] != g_fts_lx[id] || py[id] != g_fts_ly[id]) {
++					if (!g_fts_down[id] && ev_log < 12u) {
++						ev_log++;
++						printf("DDV FTS: touch id=%u down (%d,%d)\n",
++						    id, px[id], py[id]);
++					}
++					sweet_hid_touch((int)id, 1, px[id], py[id]);
++					g_fts_down[id] = 1;
++					g_fts_lx[id] = px[id];
++					g_fts_ly[id] = py[id];
++				}
++			} else if (g_fts_down[id]) {
++				if (ev_log < 12u) {
++					ev_log++;
++					printf("DDV FTS: touch id=%u up (%d,%d)\n",
++					    id, g_fts_lx[id], g_fts_ly[id]);
++				}
++				sweet_hid_touch((int)id, 0, g_fts_lx[id], g_fts_ly[id]);
++				g_fts_down[id] = 0;
++			}
++		}
++		ddv_sleep_ms(sleep_ms);
++	}
++}
++
 +static void
 +ddv_touch_thread(void *arg __unused, wait_result_t w __unused)
 +{
-+	uint32_t delay_s = 15, rstwait = 120, pin, io66;
-+	vm_offset_t gcc, tlmm, qup;
-+	int rst;
++	static const uint8_t cmd_fw_a3[5] = { 0xc0u, 0xa3u, 0xa3u, 0x00u, 0x01u };
++	static const uint8_t cmd_bt_d0[3] = { 0xc0u, 0xa1u, 0xd0u };
++	uint32_t delay_s = 15, rstwait = 120, fw_len = 0, poll = 1, pin, io66;
++	uint64_t fw_pa = 0;
++	vm_offset_t gcc, tlmm, qup, fw_va;
++	uint8_t st[2], val = 0;
++	int rst = 0, rc;
 +
 +	(void)PE_parse_boot_argn("ddvtouchdelay", &delay_s, sizeof(delay_s));
-+	printf("DDV TOUCH: waiting %us before BLSP1 QUP4 SPI probe\n", delay_s);
++	(void)PE_parse_boot_argn("ddvtouchfw", &fw_pa, sizeof(fw_pa));
++	(void)PE_parse_boot_argn("ddvtouchfwlen", &fw_len, sizeof(fw_len));
++	(void)PE_parse_boot_argn("ddvtouchpoll", &poll, sizeof(poll));
++	printf("DDV TOUCH: waiting %us before BLSP1 QUP4 SPI init\n", delay_s);
 +	ddv_sleep_ms(delay_s * 1000u);
 +
 +	gcc = ml_io_map(SDM660_GCC_PA, SDM660_GCC_SZ);
@@ -344,11 +679,11 @@ new file mode 100644
 +		uint32_t v = rd32(tlmm, TLMM_CFG(pin));
 +		wr32(tlmm, TLMM_CFG(pin), (v & ~0x3ffu) | (1u << 2) | (2u << 6));
 +	}
-+	printf("DDV TOUCH: QUP4 ver=0x%x\n", rd32(qup, QUP_HW_VERSION));
++	printf("DDV TOUCH: QUP4 ver=0x%x io_modes=0x%x\n",
++	    rd32(qup, QUP_HW_VERSION), rd32(qup, QUP_IO_M_MODES));
 +	wr32(qup, QUP_SW_RESET, 1);
 +	ddv_sleep_ms(1);
 +
-+	rst = 0;
 +	(void)PE_parse_boot_argn("ddvtouchrst", &rst, sizeof(rst));
 +	(void)PE_parse_boot_argn("ddvtouchrstwait", &rstwait, sizeof(rstwait));
 +	if (rst) {
@@ -360,7 +695,36 @@ new file mode 100644
 +		ddv_sleep_ms(rstwait);
 +	}
 +
-+	fts_probe(qup);
++	rc = fts_read_checked(qup, 0, cmd_bt_d0, 3, &val, 1, st);
++	printf("DDV FTS: pre-check st=%02x %02x d0=0x%02x (rc=%d)\n", st[0], st[1], val, rc);
++
++	if ((st[1] & 0x01u) != 0) {
++		rc = fts_read_checked(qup, 1, cmd_fw_a3, 5, &val, 1, st);
++		printf("DDV FTS: already FW mode a3=0x%02x (rc=%d)\n", val, rc);
++		if (rc != 0 || val != 0x87u)
++			return;
++	} else {
++		if (fw_pa == 0 || fw_len < 0x120u || fw_len > 0x20000u) {
++			printf("DDV FTS: ROM boot and no valid ddvtouchfw (pa=0x%llx len=%u)\n",
++			    (unsigned long long)fw_pa, fw_len);
++			return;
++		}
++		fw_va = ml_static_ptovirt((vm_offset_t)fw_pa);
++		if (fw_va == 0) {
++			printf("DDV FTS: ml_static_ptovirt(0x%llx) failed\n",
++			    (unsigned long long)fw_pa);
++			return;
++		}
++		printf("DDV FTS: loading PRAM fw from pa=0x%llx va=0x%lx len=%u\n",
++		    (unsigned long long)fw_pa, (unsigned long)fw_va, fw_len);
++		if (fts_download_fw(qup, (const uint8_t *)fw_va, fw_len) != 0) {
++			printf("DDV FTS: PRAM download failed\n");
++			return;
++		}
++	}
++
++	if (poll)
++		fts_poll_touch(qup, tlmm);
 +}
 +
 +void
