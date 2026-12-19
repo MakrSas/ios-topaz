@@ -12,17 +12,19 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/sweet_usb.c			standard
 diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
 new file mode 100644
-index 0000000..1111111
+index 0000000..2222222
 --- /dev/null
 +++ b/bsd/dev/ddv_gpu_probe.c
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,303 @@
 +/*
-+ * Read-only Milestone A GPU power/clock/SMMU/RBBM probe for Nokia 7.2 (SDM660).
++ * Milestone A GPU power/clock/SMMU/RBBM probe for Nokia 7.2 (SDM660).
 + * Gated by boot-arg ddvgpu:
 + *   0 / unset: do nothing
-+ *   1: GCC + GPUCC (GDSC, BCR, CBCR, RCG) read-only dump
-+ *   2: + SMMU GR0/SMR/S2CR dump (only if CX PWR_ON and CFG_AHB running)
-+ *   3: + A5xx RBBM status/counters dump (only if CX+GX PWR_ON and GFX3D running)
++ *   1: read-only GCC + GPUCC dump
++ *   2: + SMMU dump (only if CX PWR_ON and CFG_AHB running)
++ *   3: + A5xx RBBM dump (only if CX+GX PWR_ON and GFX3D running)
++ *   4: enable GCC GPU branches + CX GDSC, then dump SMMU
++ *   5: + gfx3d (19.2 MHz XO) + GX GDSC + rbbmtimer, then dump RBBM
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +
@@ -45,8 +47,16 @@ index 0000000..1111111
 +#define DDV_GPU_PA          0x05000000u  /* kgsl-3d0  0x05000000, size 0x40000 */
 +#define DDV_GPU_SIZE        0x40000u
 +
-+#define GDSC_PWR_ON         0x80000000u
-+#define CBCR_CLK_OFF        0x80000000u
++/* GDSC / CBCR / RCG2 masks from gdsc-regulator.c and clk-rcg2.c */
++#define GDSC_SW_COLLAPSE    (1u << 0)
++#define GDSC_PWR_ON         (1u << 31)
++#define GMEM_CLAMP_IO_MASK  (1u << 0)
++#define GMEM_RESET_MASK     (1u << 4)
++#define BCR_BLK_ARES_BIT    (1u << 0)
++#define CBCR_CLK_OFF        (1u << 31)
++#define CMD_UPDATE          (1u << 0)
++#define CMD_ROOT_EN         (1u << 1)
++#define GDSC_TIMEOUT_US     2000u
 +
 +static inline uint32_t
 +ddv_gpu_rd32(vm_offset_t base, uint32_t off)
@@ -54,10 +64,87 @@ index 0000000..1111111
 +	return *(volatile const uint32_t *)(base + (vm_offset_t)off);
 +}
 +
++static inline void
++ddv_gpu_wr32(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + (vm_offset_t)off) = val;
++}
++
++static inline void
++ddv_gpu_mb(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++ddv_gpu_udelay(uint32_t us)
++{
++	uint64_t freq = 0, start = 0, now = 0, ticks;
++
++	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++	if (freq == 0) {
++		freq = 19200000ull;
++	}
++	ticks = (freq * (uint64_t)us + 999999ull) / 1000000ull;
++	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(start));
++	do {
++		__asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
++	} while ((now - start) < ticks);
++}
++
++static uint32_t
++ddv_gpu_poll_mask(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, uint32_t timeout_us)
++{
++	uint32_t val = ddv_gpu_rd32(base, off);
++
++	for (uint32_t i = 0; i < timeout_us; i++) {
++		if ((val & mask) == want) {
++			break;
++		}
++		ddv_gpu_udelay(1u);
++		val = ddv_gpu_rd32(base, off);
++	}
++	return val;
++}
++
++static int
++ddv_gpu_enable_branch(vm_offset_t base, uint32_t off, const char *name)
++{
++	uint32_t before = ddv_gpu_rd32(base, off);
++
++	ddv_gpu_wr32(base, off, before | 1u);
++	ddv_gpu_mb();
++	uint32_t after = ddv_gpu_poll_mask(base, off, CBCR_CLK_OFF, 0u, 500u);
++	printf("DDV GPU CLK: %s %#x->%#x\n", name, before, after);
++	return (after & CBCR_CLK_OFF) == 0u;
++}
++
++static void
++ddv_gpu_rcg_xo(vm_offset_t gpucc, uint32_t cmd_off, int force_root, const char *name)
++{
++	uint32_t cmd0 = ddv_gpu_rd32(gpucc, cmd_off);
++	uint32_t cfg0 = ddv_gpu_rd32(gpucc, cmd_off + 4u);
++	/* mode[13:12]=0 (bypass), src_sel[10:8]=0 (XO), hid_div[4:0]=1 (div 1) */
++	uint32_t cfg = (cfg0 & ~0x371fu) | 0x1u;
++
++	ddv_gpu_wr32(gpucc, cmd_off + 4u, cfg);
++	ddv_gpu_mb();
++	ddv_gpu_wr32(gpucc, cmd_off, cmd0 | CMD_UPDATE);
++	ddv_gpu_mb();
++	uint32_t cmd1 = ddv_gpu_poll_mask(gpucc, cmd_off, CMD_UPDATE, 0u, 500u);
++	if (force_root) {
++		ddv_gpu_wr32(gpucc, cmd_off, cmd1 | CMD_ROOT_EN);
++		ddv_gpu_mb();
++		cmd1 = ddv_gpu_poll_mask(gpucc, cmd_off, CBCR_CLK_OFF, 0u, 500u);
++	}
++	printf("DDV GPU RCG: %s cmd=%#x->%#x cfg=%#x->%#x\n", name, cmd0, cmd1, cfg0, cfg);
++}
++
 +static void
 +ddv_gpu_dump_smmu(void)
 +{
 +	vm_offset_t smmu = ml_io_map(DDV_SMMU_PA, DDV_SMMU_SIZE);
++
 +	if (smmu == 0) {
 +		printf("DDV GPU: ml_io_map(SMMU) failed\n");
 +		return;
@@ -68,7 +155,7 @@ index 0000000..1111111
 +	    ddv_gpu_rd32(smmu, 0x024u),
 +	    ddv_gpu_rd32(smmu, 0x028u),
 +	    ddv_gpu_rd32(smmu, 0x048u));
-+	for (uint32_t i = 0; i < 4; i++) {
++	for (uint32_t i = 0; i < 4u; i++) {
 +		printf("DDV GPU SMMU: stream[%u] SMR=%#x S2CR=%#x\n",
 +		    i,
 +		    ddv_gpu_rd32(smmu, 0x800u + (i * 4u)),
@@ -80,19 +167,21 @@ index 0000000..1111111
 +ddv_gpu_dump_rbbm(void)
 +{
 +	vm_offset_t gpu = ml_io_map(DDV_GPU_PA, DDV_GPU_SIZE);
++
 +	if (gpu == 0) {
 +		printf("DDV GPU: ml_io_map(GPU) failed\n");
 +		return;
 +	}
-+	uint32_t ac0 = ddv_gpu_rd32(gpu, 0x0000u);   /* A5XX_RBBM_ALWAYS_COUNT (0x0) */
++	uint32_t ac0 = ddv_gpu_rd32(gpu, 0x0000u);   /* A5XX_RBBM_ALWAYS_COUNT */
++	ddv_gpu_udelay(10u);
 +	uint32_t ac1 = ddv_gpu_rd32(gpu, 0x0000u);
 +	uint32_t ao_lo = ddv_gpu_rd32(gpu, 0x1348u); /* 0x4d2 * 4 */
 +	uint32_t ao_hi = ddv_gpu_rd32(gpu, 0x134cu); /* 0x4d3 * 4 */
 +	uint32_t int0 = ddv_gpu_rd32(gpu, 0x1384u);  /* 0x4e1 * 4 */
 +	uint32_t st = ddv_gpu_rd32(gpu, 0x13d4u);    /* 0x4f5 * 4 */
 +	uint32_t st3 = ddv_gpu_rd32(gpu, 0x14c0u);   /* 0x530 * 4 */
-+	printf("DDV GPU RBBM: ALWAYS_COUNT=%#x->%#x ALWAYSON=%#x:%#x INT0=%#x STATUS=%#x STATUS3=%#x\n",
-+	    ac0, ac1, ao_hi, ao_lo, int0, st, st3);
++	printf("DDV GPU RBBM: AC=%#x->%#x AO=%#x:%#x\n", ac0, ac1, ao_hi, ao_lo);
++	printf("DDV GPU RBBM: INT0=%#x STATUS=%#x STATUS3=%#x\n", int0, st, st3);
 +}
 +
 +void
@@ -103,6 +192,7 @@ index 0000000..1111111
 +	if (!PE_parse_boot_argn("ddvgpu", &mode, sizeof(mode)) || mode == 0) {
 +		return;
 +	}
++	printf("DDV GPU: probe mode=%u\n", mode);
 +
 +	vm_offset_t gcc52 = ml_io_map(DDV_GCC_52_PA, 0x4000u);
 +	vm_offset_t gcc71 = ml_io_map(DDV_GCC_71_PA, 0x4000u);
@@ -118,8 +208,8 @@ index 0000000..1111111
 +	uint32_t gpu_bimc = ddv_gpu_rd32(gcc71, 0x1010u);
 +	uint32_t bimc_gfx = ddv_gpu_rd32(gcc71, 0x106cu);
 +
-+	printf("DDV GPU GCC: 5200c=%#x cfg_ahb=%#x gpu_bimc=%#x bimc_gfx=%#x\n",
-+	    g5200c, cfg_ahb, gpu_bimc, bimc_gfx);
++	printf("DDV GPU GCC: 5200c=%#x cfg_ahb=%#x\n", g5200c, cfg_ahb);
++	printf("DDV GPU GCC: gpu_bimc=%#x bimc_gfx=%#x\n", gpu_bimc, bimc_gfx);
 +
 +	uint32_t gx_dom = ddv_gpu_rd32(gpucc, 0x0130u);
 +	uint32_t cx_bcr = ddv_gpu_rd32(gpucc, 0x1000u);
@@ -144,26 +234,83 @@ index 0000000..1111111
 +	printf("DDV GPU CC: gx_bcr=%#x gx_gdscr=%#x gfx3d(rcg=%#x cbcr=%#x) timer(rcg=%#x cbcr=%#x)\n",
 +	    gx_bcr, gx_gdscr, gfx3d_rcg, gfx3d_cbcr, timer_rcg, timer_cbcr);
 +
-+	int cx_on = (cx_gdscr & GDSC_PWR_ON) != 0;
-+	int gx_on = (gx_gdscr & GDSC_PWR_ON) != 0;
-+	int ahb_on = (cfg_ahb & CBCR_CLK_OFF) == 0;
-+	int gfx3d_on = (gfx3d_cbcr & CBCR_CLK_OFF) == 0;
-+
-+	if (mode < 2) {
++	if (mode < 2u) {
 +		return;
 +	}
++
++	int cx_on = (cx_hw & GDSC_PWR_ON) != 0u;
++	int gx_on = (gx_gdscr & GDSC_PWR_ON) != 0u;
++	int ahb_on = (cfg_ahb & CBCR_CLK_OFF) == 0u;
++	int gfx3d_on = (gfx3d_cbcr & CBCR_CLK_OFF) == 0u;
++
++	if (mode >= 4u) {
++		ahb_on = ddv_gpu_enable_branch(gcc71, 0x1004u, "cfg_ahb");
++		(void)ddv_gpu_enable_branch(gcc71, 0x1010u, "gpu_bimc");
++		(void)ddv_gpu_enable_branch(gcc71, 0x106cu, "bimc_gfx");
++
++		/* gdsc_gpu_cx: clear SW_COLLAPSE on 0x1004, poll hw_ctrl 0x1008 */
++		uint32_t cx_pre = ddv_gpu_rd32(gpucc, 0x1004u);
++		ddv_gpu_wr32(gpucc, 0x1004u, cx_pre & ~GDSC_SW_COLLAPSE);
++		ddv_gpu_mb();
++		ddv_gpu_udelay(1u);
++		cx_hw = ddv_gpu_poll_mask(gpucc, 0x1008u, GDSC_PWR_ON, GDSC_PWR_ON, GDSC_TIMEOUT_US);
++		cx_gdscr = ddv_gpu_rd32(gpucc, 0x1004u);
++		cx_on = (cx_hw & GDSC_PWR_ON) != 0u;
++		printf("DDV GPU CX: gdscr=%#x->%#x hw=%#x on=%d\n", cx_pre, cx_gdscr, cx_hw, cx_on);
++	}
++
 +	if (!cx_on || !ahb_on) {
 +		printf("DDV GPU: skipping SMMU read (cx_on=%d ahb_on=%d)\n", cx_on, ahb_on);
 +		return;
 +	}
-+	if ((gpu_bimc & CBCR_CLK_OFF) != 0 || (bimc_gfx & CBCR_CLK_OFF) != 0) {
-+		printf("DDV GPU: note BIMC clk off (gpu_bimc=%#x bimc_gfx=%#x)\n", gpu_bimc, bimc_gfx);
-+	}
 +	ddv_gpu_dump_smmu();
 +
-+	if (mode < 3) {
++	if (mode == 2u || mode == 4u) {
 +		return;
 +	}
++
++	if (mode >= 5u) {
++		/* qcom,force-enable-root-clk on gdsc_gpu_gx: bring gfx3d_clk_src up on XO */
++		ddv_gpu_rcg_xo(gpucc, 0x1070u, 1, "gfx3d");
++
++		/* gdsc_gpu_gx: sw_reset (0x1090), aon reset + unclamp (0x0130), uncollapse (0x1094) */
++		uint32_t bcr = ddv_gpu_rd32(gpucc, 0x1090u);
++		ddv_gpu_wr32(gpucc, 0x1090u, bcr | BCR_BLK_ARES_BIT);
++		ddv_gpu_mb();
++		ddv_gpu_udelay(2u);
++		ddv_gpu_wr32(gpucc, 0x1090u, bcr & ~BCR_BLK_ARES_BIT);
++		ddv_gpu_mb();
++
++		uint32_t dom = ddv_gpu_rd32(gpucc, 0x0130u);
++		ddv_gpu_wr32(gpucc, 0x0130u, dom | GMEM_RESET_MASK);
++		ddv_gpu_mb();
++		ddv_gpu_udelay(2u);
++		dom &= ~GMEM_RESET_MASK;
++		ddv_gpu_wr32(gpucc, 0x0130u, dom);
++		ddv_gpu_mb();
++		dom &= ~GMEM_CLAMP_IO_MASK;
++		ddv_gpu_wr32(gpucc, 0x0130u, dom);
++		ddv_gpu_mb();
++
++		uint32_t gx_pre = ddv_gpu_rd32(gpucc, 0x1094u);
++		ddv_gpu_wr32(gpucc, 0x1094u, gx_pre & ~GDSC_SW_COLLAPSE);
++		ddv_gpu_mb();
++		ddv_gpu_udelay(2u);
++		gx_gdscr = ddv_gpu_poll_mask(gpucc, 0x1094u, GDSC_PWR_ON, GDSC_PWR_ON, GDSC_TIMEOUT_US);
++		gx_dom = ddv_gpu_rd32(gpucc, 0x0130u);
++		gx_on = (gx_gdscr & GDSC_PWR_ON) != 0u;
++		printf("DDV GPU GX: bcr=%#x dom=%#x gdscr=%#x->%#x on=%d\n",
++		    ddv_gpu_rd32(gpucc, 0x1090u), gx_dom, gx_pre, gx_gdscr, gx_on);
++
++		if (!gx_on) {
++			printf("DDV GPU: skipping RBBM read (gx_on=0)\n");
++			return;
++		}
++		gfx3d_on = ddv_gpu_enable_branch(gpucc, 0x1098u, "gfx3d");
++		ddv_gpu_rcg_xo(gpucc, 0x10b0u, 0, "rbbmtimer");
++		(void)ddv_gpu_enable_branch(gpucc, 0x10d0u, "rbbmtimer");
++	}
++
 +	if (!gx_on || !gfx3d_on) {
 +		printf("DDV GPU: skipping RBBM read (gx_on=%d gfx3d_on=%d)\n", gx_on, gfx3d_on);
 +		return;
