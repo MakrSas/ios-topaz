@@ -1,0 +1,74 @@
+From: ddv <ddv@topaz>
+Date: Sun, 20 Dec 2026 13:00:00 +0000
+Subject: [PATCH] topaz-0176: ddvgpu=6 liveness, trust-bypass, SMMU CB0 check
+
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -160,6 +160,53 @@ ddv_gpu_dump_rbbm(void)
+ 	printf("DDV GPU RBBM: INT0=%#x STATUS=%#x STATUS3=%#x\n", int0, st, st3);
+ }
+ 
++/* All offsets are BYTE offsets = register index * 4. */
++static void
++ddv_gpu_liveness_and_trust(void)
++{
++	vm_offset_t gpu = ml_io_map(DDV_GPU_PA, DDV_GPU_SIZE);
++	vm_offset_t smmu = ml_io_map(DDV_SMMU_PA, DDV_SMMU_SIZE);
++	if (gpu == 0 || smmu == 0) return;
++
++	/* INT_0_MASK: reg 0x38 -> byte 0xE0. Write/readback proves the register interface is live. */
++	uint32_t mask_orig = ddv_gpu_rd32(gpu, 0x0e0u);
++	ddv_gpu_wr32(gpu, 0x0e0u, 0xdeadbeef);
++	ddv_gpu_mb();
++	uint32_t mask_test = ddv_gpu_rd32(gpu, 0x0e0u);
++	ddv_gpu_wr32(gpu, 0x0e0u, mask_orig);
++	ddv_gpu_mb();
++	printf("DDV GPU LIVENESS: INT_0_MASK orig=%#x test=%#x\n", mask_orig, mask_test);
++
++	/* SECVID_TRUST_CNTL: reg 0xf400 -> byte 0x3D000. Write 0 / readback = zap-bypass test. */
++	uint32_t trust_orig = ddv_gpu_rd32(gpu, 0x3d000u);
++	ddv_gpu_wr32(gpu, 0x3d000u, 0);
++	ddv_gpu_mb();
++	uint32_t trust_test = ddv_gpu_rd32(gpu, 0x3d000u);
++	printf("DDV GPU TRUST: SECVID_TRUST_CNTL orig=%#x after0=%#x writable=%d\n",
++	    trust_orig, trust_test, trust_test == 0);
++
++	/* Perfctr: SEL_0 reg 0x46b->0x11AC = 1 (ALWAYS_ON); CNTL reg 0x464->0x1190 = 1.
++	 * RBBM_0_LO/HI reg 0x3b0/0x3b1 -> 0xEC0/0xEC4. */
++	ddv_gpu_wr32(gpu, 0x11acu, 1);
++	ddv_gpu_wr32(gpu, 0x1190u, 1);
++	ddv_gpu_mb();
++	uint32_t t0_lo = ddv_gpu_rd32(gpu, 0x0ec0u), t0_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
++	ddv_gpu_udelay(1000);
++	uint32_t t1_lo = ddv_gpu_rd32(gpu, 0x0ec0u), t1_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
++	ddv_gpu_udelay(9000);
++	uint32_t t2_lo = ddv_gpu_rd32(gpu, 0x0ec0u), t2_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
++	printf("DDV GPU PERF: RBBM_0 0ms=%#x:%#x 1ms=%#x:%#x 10ms=%#x:%#x\n",
++	    t0_hi, t0_lo, t1_hi, t1_lo, t2_hi, t2_lo);
++
++	/* Always-on counter reg 0x4d2/0x4d3 -> 0x1348/0x134C (was static 0x1f4 before). */
++	printf("DDV GPU AO: %#x:%#x\n", ddv_gpu_rd32(gpu, 0x134cu), ddv_gpu_rd32(gpu, 0x1348u));
++
++	/* SMMU CB0: global 0x05040000, CB0 at +0x8000. SCTLR 0x0, TCR 0x10,
++	 * TTBR0 0x20(lo)/0x24(hi), MAIR0 0x30, FSR 0x58. */
++	vm_offset_t cb0 = smmu + 0x8000u;
++	printf("DDV GPU SMMU CB0: SCTLR=%#x TCR=%#x MAIR0=%#x TTBR0=%#llx FSR=%#x\n",
++	    ddv_gpu_rd32(cb0, 0x000u), ddv_gpu_rd32(cb0, 0x010u), ddv_gpu_rd32(cb0, 0x030u),
++	    ((uint64_t)ddv_gpu_rd32(cb0, 0x024u) << 32) | ddv_gpu_rd32(cb0, 0x020u),
++	    ddv_gpu_rd32(cb0, 0x058u));
++}
++
+ void
+ ddv_gpu_probe_init(void)
+ {
+@@ -242,6 +289,10 @@ ddv_gpu_probe_init(void)
+ 		return;
+ 	}
+ 	ddv_gpu_dump_rbbm();
++
++	if (mode >= 6u) {
++		ddv_gpu_liveness_and_trust();
++	}
+ }
+ 
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
