@@ -1,12 +1,13 @@
-From e6adba796e6091dba03e6438060259b1c8ac944d Mon Sep 17 00:00:00 2001
+From 2317029263ca3f9cbb48be2c849e262dd122f6c0 Mon Sep 17 00:00:00 2001
 From: ddv <ddv@local>
-Date: Sat, 19 Dec 2026 12:21:08 +0100
-Subject: [PATCH] ddv-0174: PM660 FG MSOC + IBATT shadow reads and EMA fallback
+Date: Sat, 19 Dec 2026 12:38:29 +0100
+Subject: [PATCH] ddv-0174: hold last valid battery reading across transient
+ read glitches
 
 ---
- bsd/dev/sweet_spmi.c              | 183 +++++++++++++++++++-------
- iokit/Kernel/arm/SweetBattery.cpp | 205 ++++++++++++++++++++++--------
- 2 files changed, 294 insertions(+), 94 deletions(-)
+ bsd/dev/sweet_spmi.c              | 183 +++++++++++++++++++------
+ iokit/Kernel/arm/SweetBattery.cpp | 213 +++++++++++++++++++++++-------
+ 2 files changed, 302 insertions(+), 94 deletions(-)
 
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 index 1981490..112926c 100644
@@ -272,7 +273,7 @@ index 1981490..112926c 100644
  	return -1;
  }
 diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
-index 824c022..7c2e49b 100644
+index 824c022..a132fee 100644
 --- a/iokit/Kernel/arm/SweetBattery.cpp
 +++ b/iokit/Kernel/arm/SweetBattery.cpp
 @@ -12,6 +12,7 @@
@@ -293,9 +294,9 @@ index 824c022..7c2e49b 100644
  	IOTimerEventSource *fTimer;
 -	bool fTimerAdded, fRunning, fReal;
 -	int fLastMode;
-+	bool fTimerAdded, fRunning, fReal, fSpmiAttempted;
++	bool fTimerAdded, fRunning, fReal, fSpmiAttempted, fHasValid;
 +	int fLastMode, fArgRc, fArgVal;
-+	unsigned fFailLogs;
++	unsigned fFailLogs, fFailStreak;
  	void putNumber(const char *key, UInt32 value);
  	void putBool(const char *key, bool value);
  	void publish(unsigned percent, unsigned mv, int ma, bool external,
@@ -304,9 +305,9 @@ index 824c022..7c2e49b 100644
  	fLoop = NULL;
  	fTimer = NULL;
 -	fTimerAdded = fRunning = fReal = false;
-+	fTimerAdded = fRunning = fReal = fSpmiAttempted = false;
++	fTimerAdded = fRunning = fReal = fSpmiAttempted = fHasValid = false;
 +	fArgRc = fArgVal = 0;
-+	fFailLogs = 0;
++	fFailLogs = fFailStreak = 0;
  	if (dictionary) {
  		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
  		if (!it) {
@@ -319,7 +320,7 @@ index 824c022..7c2e49b 100644
  		    percent, mv, external, charging);
  		fLastMode = mode;
  	}
-@@ -257,54 +262,122 @@ SweetBattery::pollTopaz(void)
+@@ -257,54 +262,130 @@ SweetBattery::pollTopaz(void)
  	return true;
  }
  
@@ -418,13 +419,21 @@ index 824c022..7c2e49b 100644
 +	unsigned mv = vr ? (unsigned)(((uint64_t)rawVoltage * 122070u) / 1000000u) : 0;
 +	bool valid = vr && uOk && pOk && cOk && eOk && tOk && mv >= 2800 && mv <= 4600;
  	if (!valid) {
-+		if (fFailLogs++ < 5u) {
-+			IOLog("SWEET BATTERY: invalid sample vr=%d raw=%#x mv=%u u=%d p=%d c=%d e=%d t=%d\n",
-+			    vr, rawVoltage, mv, uOk, pOk, cOk, eOk, tOk);
++		++fFailStreak;
++		bool hold = fHasValid && fFailStreak < 4u;
++		if (fFailLogs++ < 5u || (fFailLogs % 16u) == 0u) {
++			IOLog("SWEET BATTERY: invalid sample streak=%u hold=%d vr=%d raw=%#x mv=%u u=%d p=%d c=%d e=%d t=%d\n",
++			    fFailStreak, hold ? 1 : 0, vr, rawVoltage, mv, uOk, pOk, cOk, eOk, tOk);
 +		}
++		if (hold) {
++			return;
++		}
++		fHasValid = false;
  		publish(100, 4200, 0, true, true, false, true, false, false);
  		return;
  	}
++	fHasValid = true;
++	fFailStreak = 0;
  	bool external = (usb & 0x10u) != 0;
  	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
 -	unsigned state = charger & 7u;
@@ -473,7 +482,7 @@ index 824c022..7c2e49b 100644
  }
  
  void
-@@ -317,6 +390,35 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -317,6 +398,35 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
  	}
  }
  
@@ -509,7 +518,7 @@ index 824c022..7c2e49b 100644
  bool
  SweetBattery::start(IOService *provider)
  {
-@@ -324,23 +426,24 @@ SweetBattery::start(IOService *provider)
+@@ -324,23 +434,24 @@ SweetBattery::start(IOService *provider)
  		return false;
  	}
  	(void)sweet_cpufreq_max();
