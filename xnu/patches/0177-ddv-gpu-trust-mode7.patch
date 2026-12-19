@@ -1,0 +1,55 @@
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+index 14604db..9303231 100644
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -187,14 +187,6 @@ ddv_gpu_liveness_and_trust(void)
+ 	ddv_gpu_mb();
+ 	printf("DDV GPU LIVENESS: INT_0_MASK orig=%#x test=%#x\n", mask_orig, mask_test);
+ 
+-	/* SECVID_TRUST_CNTL: reg 0xf400 -> byte 0x3D000. Write 0 / readback = zap-bypass test. */
+-	uint32_t trust_orig = ddv_gpu_rd32(gpu, 0x3d000u);
+-	ddv_gpu_wr32(gpu, 0x3d000u, 0);
+-	ddv_gpu_mb();
+-	uint32_t trust_test = ddv_gpu_rd32(gpu, 0x3d000u);
+-	printf("DDV GPU TRUST: SECVID_TRUST_CNTL orig=%#x after0=%#x writable=%d\n",
+-	    trust_orig, trust_test, trust_test == 0);
+-
+ 	/* Perfctr: SEL_0 reg 0x46b -> 0x11AC = 1 (ALWAYS_ON); CNTL reg 0x464 -> 0x1190 = 1.
+ 	 * RBBM_0_LO/HI reg 0x3b0/0x3b1 -> 0xEC0/0xEC4. */
+ 	ddv_gpu_wr32(gpu, 0x11acu, 1);
+@@ -223,6 +215,24 @@ ddv_gpu_liveness_and_trust(void)
+ 	    ddv_gpu_rd32(cb0, 0x058u));
+ }
+ 
++
++/* mode 7: the SECVID write test, alone, so a bad boot names it. */
++static void
++ddv_gpu_trust_test(void)
++{
++    vm_offset_t gpu = ml_io_map(DDV_GPU_PA, DDV_GPU_SIZE);
++    if (gpu == 0) { printf("DDV GPU TRUST: map failed\n"); return; }
++	/* SECVID_TRUST_CNTL: reg 0xf400 -> byte 0x3D000. Write 0 / readback = zap-bypass test. */
++	uint32_t trust_orig = ddv_gpu_rd32(gpu, 0x3d000u);
++	ddv_gpu_wr32(gpu, 0x3d000u, 0);
++	ddv_gpu_mb();
++	uint32_t trust_test = ddv_gpu_rd32(gpu, 0x3d000u);
++	printf("DDV GPU TRUST: SECVID_TRUST_CNTL orig=%#x after0=%#x writable=%d\n",
++	    trust_orig, trust_test, trust_test == 0);
++
++    printf("DDV GPU TRUST: test done\n");
++}
++
+ void
+ ddv_gpu_probe_init(void)
+ {
+@@ -359,6 +369,10 @@ ddv_gpu_probe_init(void)
+ 	if (mode >= 6u) {
+ 		ddv_gpu_liveness_and_trust();
+ 	}
++
++	if (mode >= 7u) {
++		ddv_gpu_trust_test();
++	}
+ }
+ 
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
