@@ -14,8 +14,17 @@ nmcli dev set "$ifname" managed no 2>/dev/null || true
 sudo ip addr replace 192.168.7.1/24 dev "$ifname"
 sudo ip link set "$ifname" up
 echo "$ifname up: 192.168.7.1 <-> phone 192.168.7.2; live log on udp/5140" >&2
-if [ $# -ge 1 ]; then
-	nc -ukl 5140 | tee -a "$1"
-else
-	nc -ukl 5140
-fi
+exec python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", 5140))
+log = open(sys.argv[1], "ab") if len(sys.argv) > 1 else None
+while True:
+    data, _ = s.recvfrom(4096)
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+    if log:
+        log.write(data)
+        log.flush()
+' "$@"

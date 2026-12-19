@@ -16,11 +16,10 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main]
+    branches: [main, topaz, ddv-sprout]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
-
 
 concurrency:
   group: xnu-${{ github.ref }}
@@ -32,7 +31,6 @@ env:
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SWEET' }}
-  # ccache: xnu is ~2000 compiles; a patch usually changes a few of them
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_BASEDIR: ${{ github.workspace }}
   CCACHE_COMPILERCHECK: content
@@ -42,9 +40,7 @@ env:
 
 jobs:
   build:
-    # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
-    # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: macos-14
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -54,25 +50,78 @@ jobs:
           git init -q dxb
           git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
           git -C dxb checkout -q FETCH_HEAD
-          # 12.5-14.3 use the top-level patches dir; ours go next to blacktop's
           cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
-          # libfirehose_kernel is built arm64e-only; the SWEET kernel is plain arm64.
-          # topaz: Cortex-A53/A73 (ARMv8.0), so the same -mcpu as the kernel
-          # (clang's apple-m1 default emits LSE atomics and LDAPR)
+          rm -f dxb/patches/014*.patch dxb/patches/015*.patch dxb/patches/09*.patch
+          : > dxb/local-patches.txt
+          for patch in xnu/patches/*.patch; do
+            name="${patch##*/}"
+            if [ -f "dxb/patches/$name" ]; then
+              printf '%s\n' "$name" >> dxb/local-patches.txt
+            fi
+          done
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          bp = Path("dxb/build.sh")
+          bs = bp.read_text()
+          pat = re.compile(
+              r'^(?P<ind>[ \t]+)else\n'
+              r'(?P<bind>[ \t]+)warning "Skipping patch \$\{PATCH\}[^"]*: \$\{APPLY_CHECK\}"\n'
+              r'(?P=ind)fi$',
+              re.MULTILINE,
+          )
+          matches = list(pat.finditer(bs))
+          if len(matches) != 1:
+              raise SystemExit(f"expected 1 patch skip block in dxb/build.sh, found {len(matches)}")
+          m = matches[0]
+          ind, bind = m.group("ind"), m.group("bind")
+          repl = (
+              ind + "else\n"
+              + bind + '[ -s "${GITHUB_WORKSPACE}/dxb/local-patches.txt" ] || { printf "::error::missing local-patches.txt\\n"; exit 1; }\n'
+              + bind + 'if grep -Fqx "$(basename "$PATCH")" "${GITHUB_WORKSPACE}/dxb/local-patches.txt"; then\n'
+              + bind + '  printf "::error::Required local patch failed: %s: %s\\n" "${PATCH}" "${APPLY_CHECK}"\n'
+              + bind + "  exit 1\n"
+              + bind + "fi\n"
+              + bind + 'warning "Skipping patch ${PATCH} (already upstream, previously applied, or malformed): ${APPLY_CHECK}"\n'
+              + ind + "fi"
+          )
+          bp.write_text(bs[:m.start()] + repl + bs[m.end():])
+          print("Patched dxb/build.sh strict local patch check")
+          PY
+          cat << 'EOF' > dxb/patches/0139-xcode16-iorpc.sh
+          #!/bin/sh
+          set -e
+          for f in iokit/IOKit/IORPC.h xnu/iokit/IOKit/IORPC.h; do
+            if [ -f "$f" ] && ! grep -q kernelContent "$f"; then
+              python3 -c 'import re, sys; p = sys.argv[1]; s = open(p).read(); s2, n = re.subn(r"(uint32_t\s+replySize;\s*\n)(\};)", r"\1#ifdef KERNEL\n\tIORPCMessage *kernelContent;\n#endif /* KERNEL */\n\2", s, count=1); assert n == 1; open(p, "w").write(s2)' "$f"
+            fi
+          done
+          EOF
+          chmod +x dxb/patches/0139-xcode16-iorpc.sh
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"/' dxb/build.sh
           grep -c 'OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"' dxb/build.sh
-          # xnu's makedefs take CC/CXX from the environment dxb exports; xcodebuild
-          # (mig, ctf tools) needs a single executable, so point at wrappers
           sed -i '' 's|export CC="$(xcrun -find clang)"|export CC="$CCACHE_WRAP/clang"|; s|export CXX="$(xcrun -find clang++)"|export CXX="$CCACHE_WRAP/clang++"|' dxb/build.sh
           grep -c 'export CC="$CCACHE_WRAP/clang"' dxb/build.sh
           ls dxb/patches
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja ccache
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
+          # Skip Homebrew (x86_64 bottles retired); jq/cmake/ninja/bash are preinstalled
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          cat << 'EOF' | sudo tee /usr/local/bin/gum >/dev/null
+          #!/bin/sh
+          while [ "$#" -gt 0 ]; do
+            if [ "$1" = "--" ]; then
+              shift
+              exec "$@"
+            fi
+            shift
+          done
+          exit 0
+          EOF
+          sudo chmod +x /usr/local/bin/xcodes /usr/local/bin/gum
+          which jq bash cmake ninja python3
           sw_vers
           ls -d /Applications/Xcode*.app
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
@@ -81,8 +130,18 @@ jobs:
           xcodebuild -version
           xcrun --find iig
           mkdir -p "$CCACHE_WRAP"
+          CCACHE_URL=$(curl -fsSL https://api.github.com/repos/ccache/ccache/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith("-darwin.tar.gz")) | .browser_download_url' | head -n 1)
+          [ -n "$CCACHE_URL" ] || CCACHE_URL="https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-darwin.tar.gz"
+          curl -fsSL "$CCACHE_URL" -o /tmp/ccache.tar.gz
+          tar -xzf /tmp/ccache.tar.gz -C /tmp
+          cp /tmp/ccache-*-darwin/ccache "$CCACHE_WRAP/ccache"
+          chmod +x "$CCACHE_WRAP/ccache"
+          echo "$CCACHE_WRAP" >> "$GITHUB_PATH"
+          "$CCACHE_WRAP/ccache" --version
           for t in clang clang++; do
-            printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            REAL_BIN="$(xcrun -find $t)"
+            printf '#!/bin/sh\nexec "%s/ccache" "%s" "$@"\n' "$CCACHE_WRAP" "$REAL_BIN" > "$CCACHE_WRAP/$t"
             chmod +x "$CCACHE_WRAP/$t"
           done
           cat "$CCACHE_WRAP/clang"
@@ -91,25 +150,81 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
+          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ github.run_id }}
           restore-keys: |
             ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
 
       - name: Build
+        id: build
         working-directory: dxb
         env:
-          # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: |
-          ccache -z
-          bash build.sh
-          ccache -s
+          : > build.log
+          command -v ccache >/dev/null 2>&1 && ccache -z >> build.log 2>&1 || true
+
+          set +e
+          bash build.sh >> build.log 2>&1
+          build_rc=$?
+          set -e
+
+          command -v ccache >/dev/null 2>&1 && ccache -s >> build.log 2>&1 || true
+          echo "exit_code=$build_rc" >> "$GITHUB_OUTPUT"
+
+          echo "=== Patch status ==="
+          grep -E 'Applying patch:|Skipping patch |Required local patch failed:|\[warning\]|\[error\]' build.log || true
+          echo "=== Errors / linker (first 120) ==="
+          err_total=$(grep -Ec 'error:|FAILED|ld:' build.log || true)
+          grep -E 'error:|FAILED|ld:' build.log | head -n 120 || true
+          if [ "${err_total:-0}" -gt 120 ]; then
+            echo "... (${err_total} total matching lines; see xnu-build-log artifact)"
+          fi
+
+          if [ "$build_rc" -ne 0 ]; then
+            echo "=== build.log tail (80 lines) ==="
+            tail -n 80 build.log
+          fi
+          exit "$build_rc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-build-log
+          path: dxb/build.log
+          if-no-files-found: warn
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out
+          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          ls -la out
+          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+          applied=$(grep -c 'Applying patch:' dxb/build.log 2>/dev/null || true)
+          skipped=$(grep -c 'Skipping patch ' dxb/build.log 2>/dev/null || true)
+          failed=$(grep -c 'Required local patch failed:' dxb/build.log 2>/dev/null || true)
+          {
+            echo "## XNU build summary"
+            echo "- Exit code: \`${{ steps.build.outputs.exit_code || 'not run' }}\`"
+            echo "- Patches: ${applied:-0} applied, ${skipped:-0} skipped, ${failed:-0} required-patch failures"
+            echo "- Kernel SHA256:"
+            if [ -s out/SHA256SUMS ]; then
+              sed 's/^/- `/' out/SHA256SUMS | sed 's/$/`/'
+            else
+              echo "  - not produced"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-kernel
+          path: out/
+          if-no-files-found: warn
 
       - name: Package build tree for local compiles
         if: always()
         run: |
-          # Generated headers, config option headers, mig output and the patched
-          # source: enough to re-run any single compile command from the log locally.
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           mkdir -p sdk-kernel-platform
           cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" sdk-kernel-platform/ || true
@@ -126,30 +241,3 @@ jobs:
           name: xnu-buildtree
           path: buildtree.tgz
           retention-days: 7
-
-      - name: Inspect closed KDK support libs
-        if: always()
-        run: |
-          mkdir -p out/kdk-libs
-          for lib in /Library/Developer/KDKs/*/System/Library/KernelSupport/lib*.a; do
-            b=$(basename "$lib" .a)
-            ar t "$lib" > "out/kdk-libs/$b.members.txt" 2>&1 || true
-            nm -m "$lib" > "out/kdk-libs/$b.nm.txt" 2>&1 || true
-            lipo -info "$lib" >> out/kdk-libs/arch.txt 2>&1 || true
-          done
-          ls -la out/kdk-libs
-
-      - name: Collect
-        if: always()
-        run: |
-          mkdir -p out
-          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
-          ls -la out
-          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: xnu-kernel
-          path: out/
-          if-no-files-found: warn

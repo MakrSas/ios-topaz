@@ -1,0 +1,113 @@
+--- a/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 14:58:31.000000000 +0100
++++ b/iokit/bsddev/IOKitBSDInit.cpp	2026-12-13 17:04:17.583183981 +0100
+@@ -82,6 +82,10 @@
+ 
+ #define SYSTEM_NVRAM_PREFIX     "40A0DDD2-77F8-4392-B4A3-1E7304206516:"
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" void sweet_usb_probe(void);
++#endif
++
+ #if CONFIG_KDP_INTERACTIVE_DEBUGGING
+ /*
+  * Touched by IOFindBSDRoot() if a RAMDisk is used for the root device.
+@@ -767,6 +771,7 @@
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_usb_probe();
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
+ //
+--- a/bsd/dev/sweet_ufs.c	2026-12-13 14:58:34.000000000 +0100
++++ b/bsd/dev/sweet_ufs.c	2026-12-13 17:04:17.584575736 +0100
+@@ -823,10 +823,9 @@
+ 	(void)PE_parse_boot_argn("sweethw", &hw, sizeof(hw));
+ 	sweet_touch_init();
+ 	sweet_keys_init();
+-	if (hw == 1) {
+-		sweet_usb_probe();
+-	} else {
+-		printf("SWEET UFS: USB skipped (topaz, sweethw=0)\n");
++	sweet_usb_probe();
++	if (hw != 1) {
++		printf("SWEET UFS: extra topaz hw skipped (sweethw=0)\n");
+ 	}
+ 	return 0;
+ }
+--- a/bsd/dev/sweet_usb.c	2026-12-13 14:58:33.000000000 +0100
++++ b/bsd/dev/sweet_usb.c	2026-12-13 17:04:17.584966689 +0100
+@@ -40,7 +40,7 @@
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+ #define GCC_PA                  0x00100000
+-#define GCC_SIZE                0x00090000
++#define GCC_SIZE                0x00094000
+ #define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: power on */
+ #define CBCR_CLK_OFF            (1u << 31)
+ 
+@@ -48,19 +48,18 @@
+ 	const char *name;
+ 	uint32_t    off;
+ } usb_cbcr[] = {
+-	{ "master", 0x0f010 },
+-	{ "sleep", 0x0f014 },
+-	{ "utmi", 0x0f018 },
+-	{ "cfg-noc-axi", 0x0502c },
+-	{ "aggre-axi", 0x8201c },
++	{ "master", 0x0f008 },
++	{ "sleep", 0x0f00c },
++	{ "utmi", 0x0f010 },
++	{ "cfg-noc-axi", 0x05018 },
++	{ "aggre-axi", 0x0f03c },
+ 	{ "ahb2phy", 0x6a004 },
+-	{ "clkref", 0x8c010 },
+ };
+ 
+-#define DWC3_PA                 0x0a600000
++#define DWC3_PA                 0x0a800000
+ #define DWC3_SIZE               0x0000d000
+-#define QUSB2_PA                0x088e2000
+-#define QUSB2_SIZE              0x00000400
++#define QUSB2_PA                0x0c012000
++#define QUSB2_SIZE              0x00000180
+ 
+ static uint32_t
+ usb_rd(vm_offset_t base, uint32_t off)
+@@ -73,10 +72,16 @@
+ void
+ sweet_usb_probe(void)
+ {
++	static bool probed = false;
+ 	int enabled = 1;
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
+ 
++	if (probed) {
++		return;
++	}
++	probed = true;
++
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+@@ -127,8 +132,8 @@
+ 	/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
+ 	 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
+ 	 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
+-	printf("SWEET USB: QUSB2 PLL_STATUS 0x%08x PWR_CTRL1 0x%08x PORT_TUNE1 0x%08x TEST1 0x%08x\n",
+-	    usb_rd(phy, 0x1a0), usb_rd(phy, 0x210), usb_rd(phy, 0x240), usb_rd(phy, 0x254));
++	printf("SWEET USB: QUSB2 R80 0x%08x R84 0x%08x R88 0x%08x R8C 0x%08x\n",
++	    usb_rd(phy, 0x80), usb_rd(phy, 0x84), usb_rd(phy, 0x88), usb_rd(phy, 0x8c));
+ }
+ 
+ /*
+@@ -164,7 +169,7 @@
+  * session; Linux dwc3-qcom forces that in software when the charger
+  * reports a cable (dwc3_qcom_vbus_override_enable).
+  */
+-#define QSCRATCH_PA             0x0a6f8800
++#define QSCRATCH_PA             0x0a8f8800
+ #define QSCRATCH_HS_PHY_CTRL    0x10
+ #define   UTMI_OTG_VBUS_VALID   (1u << 20)
+ #define   SW_SESSVLD_SEL        (1u << 28)

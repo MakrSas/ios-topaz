@@ -1,0 +1,47 @@
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -70,18 +70,24 @@
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
++	(void)tsleep(&chan, PZERO, "sweetsmp", 25 * hz);
+ 	for (int i = 0; i < 40; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "sweetsmp", 30 * hz);
+ 	}
+ }
+
++static bool sweet_sample_started;
++
+ void
+ sweet_sample_start(void)
+ {
+ 	thread_t thread;
++	if (sweet_sample_started) {
++		return;
++	}
++	sweet_sample_started = true;
+ 	if (kernel_thread_start(sweet_sample_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -694,11 +694,13 @@
+ 	extern void sweet_hfs_register(void);
+ 	sweet_hfs_register();
+ #endif
+
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	extern int sweet_emmc_init(void);
++	extern void sweet_sample_start(void);
+ 	(void)sweet_emmc_init();
++	sweet_sample_start();
+ #endif
+
+ #if CONFIG_PROC_UUID_POLICY
+ 	/* Initial proc_uuid_policy subsystem */

@@ -1,0 +1,299 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -1,54 +1,260 @@
+ /*
+- * topaz: run the Gold cluster at its top frequency. SM6225 cpufreq-hw
+- * (qcom,cpufreq-hw, freq-domain1 at 0xf523000; msm-4.19 qcom-cpufreq-hw.c
+- * layout): LUT at +0x110, 32-byte rows, PERF_STATE at +0x920.
+- * Nothing scales it down again: there is no XNU cpufreq driver yet.
++ * ddv (SDM660): Kryo 260 Gold (perfcl) CPU frequency scaling via direct
++ * PERFCL PLL (0x17816000) + RCG (0x17811050) programming.
++ *
++ * ABL leaves OSM uninitialized, and ddv-shim only exposes the 4 Gold cores
++ * (MPIDR 0x100..0x103) to XNU. Switching CFG_RCGR temporarily to GPLL0 (0x400,
++ * 300 MHz) lets us safely relock PERFCL PLL to any speedbin-1 L_VAL:
++ *   0x20 (32)  =  614 MHz (idle floor)
++ *   0x3a (58)  = 1114 MHz
++ *   0x49 (73)  = 1402 MHz
++ *   0x5b (91)  = 1747 MHz (ddv-shim boot default)
++ *   0x66 (102) = 1958 MHz
++ *   0x70 (112) = 2150 MHz
++ *   0x73 (115) = 2208 MHz (peak)
++ *
++ * Boot-arg sweetcpufreq or sysctl hw.sweet_cpufreq_mode:
++ *   0 = untouched (keeps boot clock until toggled)
++ *   1 = dynamic load-based scaling (614..2208 MHz)
++ *   2 = pin Gold cluster at peak 2208 MHz (L_VAL = 0x73)
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void thread_deallocate(thread_t);
++extern uint32_t sched_run_buckets[];
+ int sweet_cpufreq_max(void);
+ 
+-#define CPUFREQ_GOLD_PA         0x0f523000u
+-#define CPUFREQ_FREQ_LUT        0x110u
+-#define CPUFREQ_LUT_ROW         0x20u
+-#define CPUFREQ_PERF_STATE      0x920u
+-#define CPUFREQ_LUT_MAX         12
++#define SDM660_PERFCL_PLL_PA   0x17816000u
++#define SDM660_PERFCL_RCG_PA   0x17811000u
++#define RCG_CMD_OFF            0x0050u
++#define RCG_CFG_OFF            0x0054u
++
++#define PLL_MODE_OFF           0x0000u
++#define PLL_L_VAL_OFF          0x0004u
++#define PLL_USER_CTL_OFF       0x000cu
++#define PLL_STATUS_OFF         0x002cu
++#define PLL_LOCK_DET_MASK      (1u << 16)
++
++#define RCG_SRC_GPLL0          0x400u  /* 300 MHz safe bypass */
++#define RCG_SRC_PLL_EARLY      0x500u  /* PERFCL PLL early output */
++
++static const uint32_t gold_lvals[] = {
++	0x20, 0x3a, 0x49, 0x5b, 0x66, 0x70, 0x73
++};
++#define GOLD_OPP_COUNT ((uint32_t)(sizeof(gold_lvals) / sizeof(gold_lvals[0])))
++
++static vm_offset_t perfcl_pll_page;
++static vm_offset_t perfcl_rcg_page;
++static uint32_t cur_opp_idx = 3; /* 0x5b = 1747 MHz set by ddv-shim */
++static int sweet_cpufreq_mode = 0;
++static int sweet_cpufreq_mhz = 0;
++static int sweet_cpufreq_sleep_chan;
++static bool sweet_cpufreq_started;
++
++SYSCTL_INT(_hw, OID_AUTO, sweet_cpufreq_mode, CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sweet_cpufreq_mode, 0, "SDM660 cpufreq mode (0=off, 1=dynamic, 2=max)");
++SYSCTL_INT(_hw, OID_AUTO, sweet_cpufreq_mhz, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sweet_cpufreq_mhz, 0, "Live measured SDM660 Gold cluster frequency in MHz");
++
++static uint32_t
++perfcl_read_mhz(void)
++{
++	uint32_t cfg, lval;
++	if (perfcl_pll_page == 0 || perfcl_rcg_page == 0) {
++		return 0;
++	}
++	cfg = *(volatile uint32_t *)(perfcl_rcg_page + RCG_CFG_OFF);
++	lval = *(volatile uint32_t *)(perfcl_pll_page + PLL_L_VAL_OFF) & 0xffu;
++	__asm__ volatile("dmb oshld" ::: "memory");
++	if ((cfg & 0x700u) == RCG_SRC_PLL_EARLY) {
++		return (lval * 192u + 5u) / 10u;
++	}
++	return 300u;
++}
++
++static bool
++perfcl_map_pages(void)
++{
++	uint32_t lval, cfg, mode;
++	if (perfcl_pll_page == 0) {
++		perfcl_pll_page = ml_io_map(SDM660_PERFCL_PLL_PA, 0x1000u);
++		if (perfcl_pll_page == 0) {
++			printf("SWEET CPUFREQ: ml_io_map(0x%x) failed\n", SDM660_PERFCL_PLL_PA);
++			return false;
++		}
++	}
++	if (perfcl_rcg_page == 0) {
++		perfcl_rcg_page = ml_io_map(SDM660_PERFCL_RCG_PA, 0x1000u);
++		if (perfcl_rcg_page == 0) {
++			printf("SWEET CPUFREQ: ml_io_map(0x%x) failed\n", SDM660_PERFCL_RCG_PA);
++			return false;
++		}
++		mode = *(volatile uint32_t *)(perfcl_pll_page + PLL_MODE_OFF);
++		lval = *(volatile uint32_t *)(perfcl_pll_page + PLL_L_VAL_OFF);
++		cfg = *(volatile uint32_t *)(perfcl_rcg_page + RCG_CFG_OFF);
++		__asm__ volatile("dmb oshld" ::: "memory");
++		sweet_cpufreq_mhz = (int)perfcl_read_mhz();
++		printf("SWEET CPUFREQ: initial PLL mode=0x%x L=0x%x cfg=0x%x (%d MHz)\n",
++		    mode, lval, cfg, sweet_cpufreq_mhz);
++	}
++	return true;
++}
++
++static void
++rcg_switch_source(uint32_t cfg_val)
++{
++	uint32_t i;
++	*(volatile uint32_t *)(perfcl_rcg_page + RCG_CFG_OFF) = cfg_val;
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(perfcl_rcg_page + RCG_CMD_OFF) = 0x3u;
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (i = 0; i < 100000u; i++) {
++		if ((*(volatile uint32_t *)(perfcl_rcg_page + RCG_CMD_OFF) & 0x1u) == 0u) {
++			break;
++		}
++	}
++}
++
++static void
++perfcl_set_opp(uint32_t idx)
++{
++	uint32_t lval, uctl, i;
++	if (idx >= GOLD_OPP_COUNT) {
++		idx = GOLD_OPP_COUNT - 1u;
++	}
++	if (!perfcl_map_pages()) {
++		sweet_cpufreq_mode = 0;
++		return;
++	}
++	lval = gold_lvals[idx];
++
++	/* 1. Park Gold RCG onto 300 MHz GPLL0 while retuning PERFCL PLL */
++	rcg_switch_source(RCG_SRC_GPLL0);
++
++	/* 2. Reset, reprogram L_VAL, and relock PERFCL PLL */
++	*(volatile uint32_t *)(perfcl_pll_page + PLL_MODE_OFF) = 0x0u;
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(perfcl_pll_page + PLL_L_VAL_OFF) = lval;
++	uctl = *(volatile uint32_t *)(perfcl_pll_page + PLL_USER_CTL_OFF);
++	*(volatile uint32_t *)(perfcl_pll_page + PLL_USER_CTL_OFF) = uctl | 0x1u;
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	*(volatile uint32_t *)(perfcl_pll_page + PLL_MODE_OFF) = 0x2u;
++	__asm__ volatile("dsb sy" ::: "memory");
++	delay(15);
++	*(volatile uint32_t *)(perfcl_pll_page + PLL_MODE_OFF) = 0x6u;
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (i = 0; i < 100000u; i++) {
++		if ((*(volatile uint32_t *)(perfcl_pll_page + PLL_STATUS_OFF) & PLL_LOCK_DET_MASK) != 0u) {
++			break;
++		}
++	}
++	*(volatile uint32_t *)(perfcl_pll_page + PLL_MODE_OFF) = 0x7u;
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	/* 3. Switch Gold RCG back to PERFCL PLL early output */
++	rcg_switch_source(RCG_SRC_PLL_EARLY);
++
++	cur_opp_idx = idx;
++	sweet_cpufreq_mhz = (int)perfcl_read_mhz();
++}
++
++static void
++sweet_cpufreq_wait_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&sweet_cpufreq_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++sweet_cpufreq_thread(void *arg, wait_result_t result)
++{
++	uint32_t hold = 0;
++	int last_mode = 0;
++	(void)arg;
++	(void)result;
++
++	(void)perfcl_map_pages();
++
++	for (;;) {
++		int mode;
++		uint32_t max_idx;
++		uint32_t runnable;
++
++		sweet_cpufreq_wait_ms(50);
++		mode = sweet_cpufreq_mode;
++		if (mode <= 0) {
++			if (last_mode != 0) {
++				printf("SWEET CPUFREQ: mode=0 (holding %d MHz)\n", sweet_cpufreq_mhz);
++				last_mode = 0;
++			}
++			continue;
++		}
++		max_idx = GOLD_OPP_COUNT - 1u;
++		if (last_mode != mode) {
++			last_mode = mode;
++			perfcl_set_opp(max_idx);
++			printf("SWEET CPUFREQ: mode=%d -> Gold %d MHz (L=0x%x)\n",
++			    mode, sweet_cpufreq_mhz, gold_lvals[max_idx]);
++			continue;
++		}
++		if (mode >= 2) {
++			if (cur_opp_idx != max_idx) {
++				perfcl_set_opp(max_idx);
++			}
++			continue;
++		}
++		runnable = sched_run_buckets[0] + sched_run_buckets[1] + sched_run_buckets[2];
++		if (runnable >= 2u) {
++			hold = 6u;
++			if (cur_opp_idx != max_idx) {
++				perfcl_set_opp(max_idx);
++			}
++		} else if (hold > 0u) {
++			hold--;
++		} else if (cur_opp_idx > 0u) {
++			perfcl_set_opp(cur_opp_idx - 1u);
++		}
++	}
++}
+ 
+ int
+ sweet_cpufreq_max(void)
+ {
+-	int on = 1;
+-	PE_parse_boot_argn("sweetcpufreq", &on, sizeof(on));
+-	if (!on) {
++	int mode = 0;
++	thread_t thread;
++	kern_return_t kr;
++
++	if (sweet_cpufreq_started) {
+ 		return 0;
+ 	}
+-	vm_offset_t b = ml_io_map(CPUFREQ_GOLD_PA, 0x1000);
+-	if (b == 0) {
+-		return -1;
+-	}
+-	uint32_t best = 0, bestKHz = 0, prevKHz = 0;
+-	for (uint32_t i = 0; i < CPUFREQ_LUT_MAX; i++) {
+-		uint32_t v = *(volatile uint32_t *)(b + CPUFREQ_FREQ_LUT + i * CPUFREQ_LUT_ROW);
+-		uint32_t src = (v >> 30) & 3u, lval = v & 0xffu;
+-		uint32_t khz = src ? 19200u * lval : 300000u;
+-		if (i > 0 && khz == prevKHz) {
+-			break;          /* the LUT repeats its last entry */
+-		}
+-		prevKHz = khz;
+-		if (khz > bestKHz) {
+-			bestKHz = khz;
+-			best = i;
+-		}
+-	}
+-	uint32_t old = *(volatile uint32_t *)(b + CPUFREQ_PERF_STATE);
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	*(volatile uint32_t *)(b + CPUFREQ_PERF_STATE) = best;
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	printf("SWEET CPUFREQ: gold perf state %u -> %u (%u MHz)\n", old, best, bestKHz / 1000);
++	sweet_cpufreq_started = true;
++
++	(void)PE_parse_boot_argn("sweetcpufreq", &mode, sizeof(mode));
++	sweet_cpufreq_mode = mode;
++
++	if (mode > 0) {
++		perfcl_set_opp(GOLD_OPP_COUNT - 1u);
++	}
++	printf("SWEET CPUFREQ: ready (mode=%d, toggle via sysctl hw.sweet_cpufreq_mode=1|2)\n", mode);
++
++	kr = kernel_thread_start(sweet_cpufreq_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("SWEET CPUFREQ: thread start failed (kr=%d)\n", kr);
++	}
+ 	return 0;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */

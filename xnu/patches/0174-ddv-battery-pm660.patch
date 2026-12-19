@@ -1,0 +1,561 @@
+From 2317029263ca3f9cbb48be2c849e262dd122f6c0 Mon Sep 17 00:00:00 2001
+From: ddv <ddv@local>
+Date: Sat, 19 Dec 2026 12:38:29 +0100
+Subject: [PATCH] ddv-0174: hold last valid battery reading across transient
+ read glitches
+
+---
+ bsd/dev/sweet_spmi.c              | 183 +++++++++++++++++++------
+ iokit/Kernel/arm/SweetBattery.cpp | 213 +++++++++++++++++++++++-------
+ 2 files changed, 302 insertions(+), 94 deletions(-)
+
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 1981490..112926c 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -1,9 +1,9 @@
+ /*
+- * Battery-only adaptation of input/sweet_keys.c, observer EXT_READL.
+- * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
+- * No interrupt clear, peripheral enable, charger config, or PMIC writes.
+- * Init is serialized by the single built-in SweetBattery personality.
+- * Battery APIDs are disjoint from the existing keys' 008/4c1 APIDs.
++ * SPMI observer reads for the ddv (SDM660 / PM660) battery blocks.
++ * Arbiter version handling and per-APID 4 KiB observer mappings match
++ * sweet_ddv_keys.c (0173). Observer reads only; no PMIC writes.
++ * Allow-list: smb2 CHGR (0x10), USBIN (0x13), MISC (0x16), and
++ * PM660 fg-batt-soc (0x40) and fg-batt-info (0x41).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -14,17 +14,29 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+-#define SP_CORE_PA 0x0c440000u
+-#define SP_OBS_PA  0x0e600000u
+-#define SP_CFG_PA  0x0c40a000u
++#define SP_CORE_PA 0x0800f000u
++#define SP_CORE_SZ 0x00001000u
++#define SP_CFG_PA  0x0800a000u
++#define SP_CFG_SZ  0x00003000u
++#define SP_OBS_PA  0x09400000u
++#define SP_OBS_SZ  0x01000000u
+ #define SP_NO_APID 0xffffu
++#define SP_CACHE_N 8u
+ 
+-static vm_offset_t sp_core, sp_obs, sp_cfg;
++struct sp_ch {
++	unsigned ppid;
++	uint16_t apid;
++	uint16_t owner;
++	unsigned page_off;
++	vm_offset_t page_va;
++	bool poisoned;
++};
++
++static vm_offset_t sp_core, sp_cfg;
+ static IOLock *sp_lock;
+-static unsigned sp_count;
+-static bool sp_attempted, sp_ready;
+-/* A timed-out command may complete late: never reuse that lane this boot. */
+-static bool sp_poisoned[512];
++static unsigned sp_count, sp_cache_n, sp_err_logs;
++static bool sp_attempted, sp_ready, sp_v5;
++static struct sp_ch sp_cache[SP_CACHE_N];
+ 
+ static uint32_t
+ sp_rd(vm_offset_t base, unsigned off)
+@@ -34,23 +46,89 @@ sp_rd(vm_offset_t base, unsigned off)
+ 	return value;
+ }
+ 
++static bool
++sp_allowed(unsigned sid, unsigned addr)
++{
++	unsigned peripheral = addr >> 8;
++	return sid == 0 && addr <= 0xffffu &&
++	    (peripheral == 0x10u || peripheral == 0x13u ||
++	     peripheral == 0x16u || peripheral == 0x40u ||
++	     peripheral == 0x41u);
++}
++
+ static uint16_t
+-sp_find_apid(unsigned ppid)
++sp_find_apid(unsigned ppid, uint16_t *out_owner)
+ {
+ 	uint16_t found = SP_NO_APID;
++	uint16_t found_owner = 0xffffu;
++	unsigned map_base = sp_v5 ? 0x900u : 0x800u;
++
+ 	for (unsigned i = 0; i < sp_count; ++i) {
+-		uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
++		if (map_base + 4u * i + 4u > SP_CORE_SZ ||
++		    0x700u + 4u * i + 4u > SP_CFG_SZ) {
++			break;
++		}
++		uint32_t map = sp_rd(sp_core, map_base + 4u * i);
+ 		if (!map || ((map >> 8) & 0xfffu) != ppid) {
+ 			continue;
+ 		}
+ 		unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
+-		if (found == SP_NO_APID || owner == 0) {
++		if (found == SP_NO_APID || (found_owner != 0 && owner == 0)) {
+ 			found = (uint16_t)i;
++			found_owner = (uint16_t)owner;
+ 		}
+ 	}
++	*out_owner = found_owner;
+ 	return found;
+ }
+ 
++static struct sp_ch *
++sp_get_ch(unsigned ppid)
++{
++	for (unsigned i = 0; i < sp_cache_n; ++i) {
++		if (sp_cache[i].ppid == ppid) {
++			return &sp_cache[i];
++		}
++	}
++	if (sp_cache_n >= SP_CACHE_N) {
++		return NULL;
++	}
++	struct sp_ch *ch = &sp_cache[sp_cache_n++];
++	ch->ppid = ppid;
++	ch->apid = SP_NO_APID;
++	ch->owner = 0xffffu;
++	ch->page_off = 0;
++	ch->page_va = 0;
++	ch->poisoned = true;
++
++	uint16_t owner = 0xffffu;
++	uint16_t apid = sp_find_apid(ppid, &owner);
++	if (apid == SP_NO_APID) {
++		printf("SWEET BATTERY: SPMI APID miss ppid=%#x\n", ppid);
++		return ch;
++	}
++	unsigned obs_off = sp_v5 ? (0x80u * (unsigned)apid) : (0x8000u * (unsigned)apid);
++	if (obs_off + 0x20u > SP_OBS_SZ) {
++		printf("SWEET BATTERY: SPMI obs offset OOB ppid=%#x APID=%u off=%#x\n",
++		    ppid, apid, obs_off);
++		return ch;
++	}
++	vm_offset_t va = ml_io_map(SP_OBS_PA + (obs_off & ~0xfffu), 0x1000u);
++	if (!va) {
++		printf("SWEET BATTERY: SPMI obs page map failed ppid=%#x APID=%u\n",
++		    ppid, apid);
++		return ch;
++	}
++	ch->apid = apid;
++	ch->owner = owner;
++	ch->page_off = obs_off & 0xfffu;
++	ch->page_va = va;
++	ch->poisoned = false;
++	printf("SWEET BATTERY: mapped ppid=%#x APID=%u owner=%u obs=%#x\n",
++	    ppid, apid, owner, obs_off);
++	return ch;
++}
++
+ int
+ sweet_spmi_init(void)
+ {
+@@ -60,66 +138,85 @@ sweet_spmi_init(void)
+ 	sp_attempted = true;
+ 	sp_lock = IOLockAlloc();
+ 	if (!sp_lock) {
++		printf("SWEET BATTERY: SPMI lock alloc failed\n");
+ 		return -1;
+ 	}
+-	sp_core = ml_io_map(SP_CORE_PA, 0x2000);
+-	sp_cfg = ml_io_map(SP_CFG_PA, 0x1000);
+-	sp_obs = ml_io_map(SP_OBS_PA, 0x10000); /* EE 0, 512 * 0x80 */
+-	if (!sp_core || !sp_cfg || !sp_obs) {
+-		printf("SWEET BATTERY: SPMI mapping failed\n");
++	vm_offset_t core = ml_io_map(SP_CORE_PA, SP_CORE_SZ);
++	vm_offset_t cfg = ml_io_map(SP_CFG_PA, SP_CFG_SZ);
++	if (!core || !cfg) {
++		printf("SWEET BATTERY: SPMI core/cfg mapping failed\n");
+ 		return -1;
+ 	}
+-	uint32_t arb_version = sp_rd(sp_core, 0);
+-	sp_count = sp_rd(sp_core, 4) & 0x7ffu;
+-	if (arb_version < 0x50000000u || arb_version >= 0x70000000u ||
+-	    !sp_count || sp_count > 512) {
+-		printf("SWEET BATTERY: unsupported SPMI arb=%#x APIDs=%u\n",
+-		    arb_version, sp_count);
++	uint32_t arb_version = sp_rd(core, 0u);
++	unsigned count = 0;
++	const char *mode = "none";
++	if (arb_version >= 0x20010000u && arb_version < 0x50000000u) {
++		sp_v5 = false;
++		count = 512u;
++		mode = "v2/v3";
++	} else if (arb_version >= 0x50000000u && arb_version < 0x70000000u) {
++		sp_v5 = true;
++		count = sp_rd(core, 4u) & 0x7ffu;
++		if (count > 448u) {
++			printf("SWEET BATTERY: v5 count=%u capped to 448 (core=0x1000)\n", count);
++			count = 448u;
++		}
++		mode = "v5";
++	} else {
++		printf("SWEET BATTERY: unsupported SPMI arb=%#x\n", arb_version);
+ 		return -1;
+ 	}
++	if (!count) {
++		printf("SWEET BATTERY: SPMI arb=%#x zero APIDs\n", arb_version);
++		return -1;
++	}
++	sp_core = core;
++	sp_cfg = cfg;
++	sp_count = count;
+ 	sp_ready = true;
+-	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
+-	    arb_version, sp_count);
++	printf("SWEET BATTERY: SPMI arb=%#x(%s) v5=%d APIDs=%u, observer reads only\n",
++	    arb_version, mode, sp_v5 ? 1 : 0, sp_count);
+ 	return 0;
+ }
+ 
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+-	/* Restrict access to the battery blocks; keys retain their own lanes. */
+-	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
+-	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+-	    peripheral != 0x13 && peripheral != 0x48)) {
++	if (!sp_ready || !sp_lock || !out || !sp_allowed(sid, addr)) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+-	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
+-	if (apid == SP_NO_APID || sp_poisoned[apid]) {
++	struct sp_ch *ch = sp_get_ch((sid << 8) | (addr >> 8));
++	if (!ch || ch->poisoned || ch->apid == SP_NO_APID || !ch->page_va) {
+ 		IOLockUnlock(sp_lock);
+ 		return -1;
+ 	}
+-	unsigned off = 0x80u * apid;
++	unsigned off = ch->page_off;
+ 	uint32_t cmd = (1u << 27) | ((addr & 0xffu) << 4);
++	uint32_t status = 0;
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+-	*(volatile uint32_t *)(sp_obs + off) = cmd; /* EXT_READL, BC=0 */
++	*(volatile uint32_t *)(ch->page_va + off) = cmd; /* EXT_READL, BC=0 */
+ 	__asm__ volatile("dsb osh" ::: "memory");
+ 	for (unsigned i = 0; i < 1000; ++i) {
+-		uint32_t status = sp_rd(sp_obs, off + 0x08u);
++		status = sp_rd(ch->page_va, off + 0x08u);
+ 		if (status & 1u) {
+ 			if (status & 0x0eu) {
++				if (sp_err_logs++ < 8u) {
++					printf("SWEET BATTERY: SPMI err sid=%u addr=%#x APID=%u status=%#x\n",
++					    sid, addr, ch->apid, status);
++				}
+ 				IOLockUnlock(sp_lock);
+ 				return -1;
+ 			}
+-			*out = (uint8_t)sp_rd(sp_obs, off + 0x18u);
++			*out = (uint8_t)sp_rd(ch->page_va, off + 0x18u);
+ 			IOLockUnlock(sp_lock);
+ 			return 0;
+ 		}
+ 		delay(1);
+ 	}
+-	sp_poisoned[apid] = true;
+-	printf("SWEET BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\n",
+-	    sid, addr, apid);
++	ch->poisoned = true;
++	printf("SWEET BATTERY: SPMI timeout sid=%u addr=%#x APID=%u status=%#x disabled\n",
++	    sid, addr, ch->apid, status);
+ 	IOLockUnlock(sp_lock);
+ 	return -1;
+ }
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 824c022..a132fee 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -12,6 +12,7 @@
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
++#include <kern/thread.h>
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+@@ -27,11 +28,13 @@ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
++	void pollThread(void);
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+-	bool fTimerAdded, fRunning, fReal;
+-	int fLastMode;
++	bool fTimerAdded, fRunning, fReal, fSpmiAttempted, fHasValid;
++	int fLastMode, fArgRc, fArgVal;
++	unsigned fFailLogs, fFailStreak;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -56,7 +59,9 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	}
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+-	fTimerAdded = fRunning = fReal = false;
++	fTimerAdded = fRunning = fReal = fSpmiAttempted = fHasValid = false;
++	fArgRc = fArgVal = 0;
++	fFailLogs = fFailStreak = 0;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -159,7 +164,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PM6150 / estimated SOC" : "static fallback",
++		    measured ? "PM660 / live gauge" : "static fallback",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -257,54 +262,130 @@ SweetBattery::pollTopaz(void)
+ 	return true;
+ }
+ 
++static bool
++ddvReadMsoc(unsigned *outPct, uint8_t *outRaw)
++{
++	for (unsigned tries = 0; tries < 5u; ++tries) {
++		uint8_t c0 = 0, c1 = 0;
++		if (sweet_spmi_read(0, 0x4009, &c0) != 0 ||
++		    sweet_spmi_read(0, 0x400a, &c1) != 0) {
++			return false;
++		}
++		if (c0 == c1) {
++			*outRaw = c0;
++			if (c0 == 255u) {
++				*outPct = 100u;
++			} else if (c0 == 0u) {
++				*outPct = 0u;
++			} else {
++				*outPct = (((unsigned)(c0 - 1u) * 98u) + 126u) / 253u + 1u;
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++ddvReadShadowWord(uint16_t addr, uint16_t cpAddr, uint16_t *out)
++{
++	for (unsigned tries = 0; tries < 5u; ++tries) {
++		uint8_t b0 = 0, b1 = 0, c0 = 0, c1 = 0;
++		if (sweet_spmi_read(0, addr, &b0) != 0 ||
++		    sweet_spmi_read(0, addr + 1u, &b1) != 0 ||
++		    sweet_spmi_read(0, cpAddr, &c0) != 0 ||
++		    sweet_spmi_read(0, cpAddr + 1u, &c1) != 0) {
++			return false;
++		}
++		if (b0 == c0 && b1 == c1) {
++			*out = (uint16_t)((unsigned)b0 | ((unsigned)b1 << 8));
++			return true;
++		}
++	}
++	return false;
++}
++
+ void
+ SweetBattery::poll(void)
+ {
+-	if (fReal && pollTopaz()) {
+-		return;
++	if (fReal && !fSpmiAttempted) {
++		fSpmiAttempted = true;
++		IOLog("SWEET BATTERY: lazy SPMI init starting\n");
++		fReal = (sweet_spmi_init() == 0);
++		if (!fReal) {
++			IOLog("SWEET BATTERY: SPMI init failed, static fallback\n");
++			publish(100, 4200, 0, true, true, false, true, false, false);
++			return;
++		}
+ 	}
+-	if (fReal) {
++	if (!fReal) {
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+ 	}
+-	uint8_t type, present, usb, path, charger, error, temperature;
+-	uint16_t rawVoltage;
+-	bool valid = fReal &&
+-	    !sweet_spmi_read(0, 0x4804, &type) && type == 0x0d &&
+-	    !sweet_spmi_read(0, 0x4808, &present) && (present & 1u) &&
+-	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
+-	    !sweet_spmi_read(0, 0x1310, &usb) &&
+-	    !sweet_spmi_read(0, 0x110b, &path) &&
+-	    !sweet_spmi_read(0, 0x1006, &charger) &&
+-	    !sweet_spmi_read(0, 0x1007, &error) &&
+-	    !sweet_spmi_read(0, 0x100d, &temperature);
+-	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
+-	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
+-	valid = valid && mv >= 2800 && mv <= 4600;
++	/*
++	 * ddv / PM660: qpnp-fg-gen3 BATT_SOC_FG_MONOTONIC_SOC (0x4009/0x400A),
++	 * BATT_INFO_VBATT_LSB (0x41A0, 122070/1000 uV/LSB), BATT_INFO_IBATT_LSB
++	 * (0x41A2/0x41A8 shadow, 488281/1000 uA/LSB), plus smb2:
++	 * USBIN_INT_RT_STS=0x1310, POWER_PATH_STATUS=0x160B,
++	 * BATTERY_CHARGER_STATUS_1/2/7=0x1006/0x1007/0x100D.
++	 */
++	uint8_t usb = 0, path = 0, charger = 0, error = 0, temperature = 0;
++	uint16_t rawVoltage = 0;
++	bool vr = readWord(0x41a0, &rawVoltage) && rawVoltage != 0;
++	bool uOk = !sweet_spmi_read(0, 0x1310, &usb);
++	bool pOk = !sweet_spmi_read(0, 0x160b, &path);
++	bool cOk = !sweet_spmi_read(0, 0x1006, &charger);
++	bool eOk = !sweet_spmi_read(0, 0x1007, &error);
++	bool tOk = !sweet_spmi_read(0, 0x100d, &temperature);
++	unsigned mv = vr ? (unsigned)(((uint64_t)rawVoltage * 122070u) / 1000000u) : 0;
++	bool valid = vr && uOk && pOk && cOk && eOk && tOk && mv >= 2800 && mv <= 4600;
+ 	if (!valid) {
++		++fFailStreak;
++		bool hold = fHasValid && fFailStreak < 4u;
++		if (fFailLogs++ < 5u || (fFailLogs % 16u) == 0u) {
++			IOLog("SWEET BATTERY: invalid sample streak=%u hold=%d vr=%d raw=%#x mv=%u u=%d p=%d c=%d e=%d t=%d\n",
++			    fFailStreak, hold ? 1 : 0, vr, rawVoltage, mv, uOk, pOk, cOk, eOk, tOk);
++		}
++		if (hold) {
++			return;
++		}
++		fHasValid = false;
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+ 	}
++	fHasValid = true;
++	fFailStreak = 0;
+ 	bool external = (usb & 0x10u) != 0;
+ 	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
+-	unsigned state = charger & 7u;
+-	bool charging = capable && state >= 1 && state <= 4 &&
+-	    !(error & 2u) && !(temperature & 0x0cu);
+-	/* Inhibit (0) does not by itself establish full capacity. */
+-	bool full = external && state == 5 && !(error & 2u);
++	unsigned state = charger & 7u; /* 0..4 = trickle..taper, 5 = terminate */
++	bool charging = capable && state <= 4u &&
++	    !(error & 0x73u) && !(temperature & 0x0cu);
++	bool full = external && state == 5u && !(error & 0x70u);
++
++	uint8_t msocRaw = 0;
++	unsigned msocPct = 0;
++	bool msocOk = ddvReadMsoc(&msocPct, &msocRaw) && (msocRaw > 0u || mv < 3200u);
++	static unsigned smoothMv = 0;
++	smoothMv = smoothMv ? ((smoothMv * 3u + mv + 2u) / 4u) : mv;
++	unsigned pct = full ? 100u : (msocOk ? msocPct : estimatePercent(smoothMv));
++
++	uint16_t rawCurrent = 0;
++	bool iOk = ddvReadShadowWord(0x41a2, 0x41a8, &rawCurrent);
+ 	int ma = 0;
+-	uint8_t subtype;
+-	uint16_t rawCurrent;
+-	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
+-	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
+-	    rawCurrent != 0x8000;
+-	if (currentValid) {
++	if (iOk) {
+ 		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
+ 		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
+-		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
++		ma = -(int)(((int64_t)signedRaw * 488281) / 1000000);
++	}
++
++	publish(pct, mv, ma, external, capable, charging, full, true, iOk);
++	static unsigned logs = 0;
++	if (logs++ < 8u || logs % 4u == 0) {
++		IOLog("SWEET BATTERY: pm660 %u%% (%s) msoc=%d/%#x mv=%u(s=%u) i=%d/%#x/%dmA usb=%#x path=%#x chg=%#x err=%#x temp=%#x ext=%d cur=%d full=%d\n",
++		    pct, msocOk ? "msoc" : "mv-ema", msocOk, msocRaw, mv, smoothMv,
++		    iOk, rawCurrent, ma, usb, path, charger, error, temperature,
++		    external, charging, full);
+ 	}
+-	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
+-	    charging, full, true, currentValid);
+ }
+ 
+ void
+@@ -317,6 +398,35 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ }
+ 
++void
++SweetBattery::pollThread(void)
++{
++	IOSleep(20000);
++	IOLog("SWEET BATTERY: thread wake rc=%d real=%d fReal=%d\n",
++	    fArgRc, fArgVal, fReal);
++	if (fReal && fRunning) {
++		poll();
++		while (fReal && fRunning) {
++			IOSleep(15000);
++			if (fReal && fRunning) {
++				poll();
++			}
++		}
++	}
++	release();
++	thread_terminate(current_thread());
++}
++
++extern "C" {
++static void
++sweet_battery_thread_entry(void *arg, wait_result_t wr)
++{
++	(void)wr;
++	SweetBattery *self = (SweetBattery *)arg;
++	self->pollThread();
++}
++}
++
+ bool
+ SweetBattery::start(IOService *provider)
+ {
+@@ -324,23 +434,24 @@ SweetBattery::start(IOService *provider)
+ 		return false;
+ 	}
+ 	(void)sweet_cpufreq_max();
+-	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
+-	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+-	fReal = real == 1 && sweet_i2c1_init() == 0;
++	int real = 0;   /* opt-in via sweetbattery=1; defer SPMI init past early boot */
++	int rc = PE_parse_boot_argn("sweetbattery", &real, sizeof(real)) ? 1 : 0;
++	fArgRc = rc;
++	fArgVal = real;
++	fReal = (rc != 0 && real == 1);
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+-	poll();
+-	if (fReal) {
+-		fLoop = IOWorkLoop::workLoop();
+-		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+-		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+-			fTimerAdded = true;
+-			fRunning = true;
+-			fTimer->setTimeoutMS(10000);
+-		} else {
+-			fReal = false;
+-			poll();
+-			IOLog("SWEET BATTERY: timer unavailable; static fallback\n");
+-		}
++	publish(100, 4200, 0, true, true, false, true, false, false);
++	fRunning = true;
++	retain();
++	thread_t th = THREAD_NULL;
++	kern_return_t kr = kernel_thread_start(sweet_battery_thread_entry, this, &th);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		fRunning = false;
++		fReal = false;
++		release();
++		IOLog("SWEET BATTERY: thread start failed kr=%d; static fallback\n", kr);
+ 	}
+ 	registerService();
+ 	return true;
