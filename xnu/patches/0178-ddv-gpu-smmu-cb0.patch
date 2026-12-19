@@ -1,0 +1,91 @@
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+index 9303231..85b2a70 100644
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -233,6 +233,71 @@ ddv_gpu_trust_test(void)
+     printf("DDV GPU TRUST: test done\n");
+ }
+ 
++/* mode 8: SMMU CB0 for SID 0, 3-level 4K tables, ATS1PR/PAR proof. Leaves SMMU on. */
++extern vm_offset_t ml_static_vtophys(vm_offset_t vaddr);
++static uint64_t ddv_smmu_l1[512] __attribute__((aligned(4096)));
++static uint64_t ddv_smmu_l2[512] __attribute__((aligned(4096)));
++#define DDV_PTE_TABLE(p)	((uint64_t)(p) | 0x3ull)
++/* block: AttrIndx<<2, AF bit10, PXN bit53, XN bit54, valid 0x1 */
++#define DDV_PTE_BLOCK(p, ai)	((uint64_t)(p) | ((uint64_t)(ai) << 2) | (1ull << 10) | (1ull << 53) | (1ull << 54) | 0x1ull)
++
++static void
++ddv_gpu_smmu_test(void)
++{
++	vm_offset_t smmu = ml_io_map(DDV_SMMU_PA, DDV_SMMU_SIZE);
++	vm_offset_t cb0;
++	uint64_t l1_pa, l2_pa, par;
++	uint32_t iova_lo;
++
++	if (smmu == 0) { printf("DDV GPU SMMU8: map failed\n"); return; }
++	cb0 = smmu + 0x8000u;                       /* KGSL_IOMMU_CB0_OFFSET, stride 1<<12 */
++	l1_pa = ml_static_vtophys((vm_offset_t)ddv_smmu_l1);
++	l2_pa = ml_static_vtophys((vm_offset_t)ddv_smmu_l2);
++	printf("DDV GPU SMMU8: l1_pa=%#llx l2_pa=%#llx\n", l1_pa, l2_pa);
++	if (l1_pa == 0 || l2_pa == 0 || (l1_pa & 0xfff) != 0 || (l2_pa & 0xfff) != 0) {
++		printf("DDV GPU SMMU8: bad table PAs, aborting\n"); return;
++	}
++	ddv_smmu_l2[(unsigned)(l1_pa >> 21)] = DDV_PTE_BLOCK(l1_pa & ~0x1fffffull, 1);   /* RAM: WBWA */
++	ddv_smmu_l2[(unsigned)(DDV_GPU_PA >> 21)] = DDV_PTE_BLOCK(DDV_GPU_PA, 2);        /* GPU: device */
++	ddv_smmu_l2[(unsigned)(DDV_SMMU_PA >> 21)] = DDV_PTE_BLOCK(DDV_SMMU_PA, 2);
++	ddv_smmu_l1[0] = DDV_PTE_TABLE(l2_pa);                                          /* IOVA 0..1G */
++
++	ddv_gpu_wr32(cb0, 0x38u, 0x0004ff44u);    /* MAIR0: 0=NC 1=WBWA 2=DEV */
++	ddv_gpu_wr32(cb0, 0x3cu, 0u);
++	ddv_gpu_wr32(cb0, 0x30u, 0x2559u);        /* T0SZ=25 SL0=1 IRGN0/ORGN0=WBWA SH0=OS TG0=4K */
++	ddv_gpu_wr32(cb0, 0x34u, 0x1u);           /* IPS=36bit */
++	ddv_gpu_wr32(cb0, 0x20u, (uint32_t)l1_pa);
++	ddv_gpu_wr32(cb0, 0x24u, 0x1u);           /* ASID 1 */
++	ddv_gpu_mb();
++	ddv_gpu_wr32(cb0, 0x618u, 0u);            /* S1 TLBIALL */
++	ddv_gpu_wr32(cb0, 0x7f0u, 0u);            /* TLBSYNC */
++	ddv_gpu_mb();
++	for (int i = 0; i < 1000 && (ddv_gpu_rd32(cb0, 0x7f4u) & 1u) != 0; i++)
++		ddv_gpu_udelay(1);
++	ddv_gpu_wr32(smmu, 0x800u, 0x80000000u);  /* SMR0: VALID, sid 0, mask 0 */
++	ddv_gpu_wr32(smmu, 0xc00u, 0x0u);         /* S2CR0: TRANS -> CB0 */
++	ddv_gpu_mb();
++	ddv_gpu_wr32(cb0, 0x0u, 0x21u);           /* SCTLR: M | CFRE */
++	ddv_gpu_mb();
++	ddv_gpu_udelay(100);
++	printf("DDV GPU SMMU8: SCTLR=%#x SMR0=%#x S2CR0=%#x\n", ddv_gpu_rd32(cb0, 0x0u),
++	    ddv_gpu_rd32(smmu, 0x800u), ddv_gpu_rd32(smmu, 0xc00u));
++
++	for (int t = 0; t < 2; t++) {
++		uint64_t iova = t == 0 ? (uint64_t)DDV_GPU_PA : l1_pa;
++		ddv_gpu_wr32(cb0, 0x58u, 0xffffffffu);                 /* clear FSR */
++		iova_lo = (uint32_t)iova;
++		ddv_gpu_wr32(cb0, 0x800u, iova_lo);                    /* ATS1PR */
++		ddv_gpu_wr32(cb0, 0x804u, (uint32_t)(iova >> 32));
++		ddv_gpu_mb();
++		ddv_gpu_udelay(10);
++		par = ((uint64_t)ddv_gpu_rd32(cb0, 0x54u) << 32) | ddv_gpu_rd32(cb0, 0x50u);
++		printf("DDV GPU SMMU8: ATS iova=%#llx par=%#llx fault=%llu pa=%#llx FSR=%#x FAR=%#x\n",
++		    iova, par, (unsigned long long)(par & 1),
++		    (unsigned long long)(par & 0x000000ffffff000ull), ddv_gpu_rd32(cb0, 0x58u), ddv_gpu_rd32(cb0, 0x60u));
++	}
++}
++
+ void
+ ddv_gpu_probe_init(void)
+ {
+@@ -370,9 +435,13 @@ ddv_gpu_probe_init(void)
+ 		ddv_gpu_liveness_and_trust();
+ 	}
+ 
+-	if (mode >= 7u) {
++	if (mode == 7u) {
+ 		ddv_gpu_trust_test();
+ 	}
++
++	if (mode >= 8u) {
++		ddv_gpu_smmu_test();
++	}
+ }
+ 
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
