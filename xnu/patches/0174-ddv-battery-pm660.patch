@@ -1,16 +1,15 @@
-From 57cdf6f36de457bb128232b239d8b395156bff80 Mon Sep 17 00:00:00 2001
+From e6adba796e6091dba03e6438060259b1c8ac944d Mon Sep 17 00:00:00 2001
 From: ddv <ddv@local>
-Date: Sat, 19 Dec 2026 08:21:42 +0100
-Subject: [PATCH] ddv-0174: poll PM660 battery on kernel_thread_start with lazy
- SPMI init
+Date: Sat, 19 Dec 2026 12:21:08 +0100
+Subject: [PATCH] ddv-0174: PM660 FG MSOC + IBATT shadow reads and EMA fallback
 
 ---
- bsd/dev/sweet_spmi.c              | 182 +++++++++++++++++++++++-------
- iokit/Kernel/arm/SweetBattery.cpp | 150 +++++++++++++++---------
- 2 files changed, 235 insertions(+), 97 deletions(-)
+ bsd/dev/sweet_spmi.c              | 183 +++++++++++++++++++-------
+ iokit/Kernel/arm/SweetBattery.cpp | 205 ++++++++++++++++++++++--------
+ 2 files changed, 294 insertions(+), 94 deletions(-)
 
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
-index 1981490..21ff551 100644
+index 1981490..112926c 100644
 --- a/bsd/dev/sweet_spmi.c
 +++ b/bsd/dev/sweet_spmi.c
 @@ -1,9 +1,9 @@
@@ -24,7 +23,7 @@ index 1981490..21ff551 100644
 + * Arbiter version handling and per-APID 4 KiB observer mappings match
 + * sweet_ddv_keys.c (0173). Observer reads only; no PMIC writes.
 + * Allow-list: smb2 CHGR (0x10), USBIN (0x13), MISC (0x16), and
-+ * PM660 fg-batt-info (0x41).
++ * PM660 fg-batt-soc (0x40) and fg-batt-info (0x41).
   */
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <sys/param.h>
@@ -66,7 +65,7 @@ index 1981490..21ff551 100644
  
  static uint32_t
  sp_rd(vm_offset_t base, unsigned off)
-@@ -34,23 +46,88 @@ sp_rd(vm_offset_t base, unsigned off)
+@@ -34,23 +46,89 @@ sp_rd(vm_offset_t base, unsigned off)
  	return value;
  }
  
@@ -76,7 +75,8 @@ index 1981490..21ff551 100644
 +	unsigned peripheral = addr >> 8;
 +	return sid == 0 && addr <= 0xffffu &&
 +	    (peripheral == 0x10u || peripheral == 0x13u ||
-+	     peripheral == 0x16u || peripheral == 0x41u);
++	     peripheral == 0x16u || peripheral == 0x40u ||
++	     peripheral == 0x41u);
 +}
 +
  static uint16_t
@@ -158,7 +158,7 @@ index 1981490..21ff551 100644
  int
  sweet_spmi_init(void)
  {
-@@ -60,66 +137,85 @@ sweet_spmi_init(void)
+@@ -60,66 +138,85 @@ sweet_spmi_init(void)
  	sp_attempted = true;
  	sp_lock = IOLockAlloc();
  	if (!sp_lock) {
@@ -272,7 +272,7 @@ index 1981490..21ff551 100644
  	return -1;
  }
 diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
-index 824c022..8dac499 100644
+index 824c022..7c2e49b 100644
 --- a/iokit/Kernel/arm/SweetBattery.cpp
 +++ b/iokit/Kernel/arm/SweetBattery.cpp
 @@ -12,6 +12,7 @@
@@ -315,11 +315,57 @@ index 824c022..8dac499 100644
  	if (mode != fLastMode) {
  		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
 -		    measured ? "PM6150 / estimated SOC" : "static fallback",
-+		    measured ? "PM660 / estimated SOC" : "static fallback",
++		    measured ? "PM660 / live gauge" : "static fallback",
  		    percent, mv, external, charging);
  		fLastMode = mode;
  	}
-@@ -260,51 +265,58 @@ SweetBattery::pollTopaz(void)
+@@ -257,54 +262,122 @@ SweetBattery::pollTopaz(void)
+ 	return true;
+ }
+ 
++static bool
++ddvReadMsoc(unsigned *outPct, uint8_t *outRaw)
++{
++	for (unsigned tries = 0; tries < 5u; ++tries) {
++		uint8_t c0 = 0, c1 = 0;
++		if (sweet_spmi_read(0, 0x4009, &c0) != 0 ||
++		    sweet_spmi_read(0, 0x400a, &c1) != 0) {
++			return false;
++		}
++		if (c0 == c1) {
++			*outRaw = c0;
++			if (c0 == 255u) {
++				*outPct = 100u;
++			} else if (c0 == 0u) {
++				*outPct = 0u;
++			} else {
++				*outPct = (((unsigned)(c0 - 1u) * 98u) + 126u) / 253u + 1u;
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++ddvReadShadowWord(uint16_t addr, uint16_t cpAddr, uint16_t *out)
++{
++	for (unsigned tries = 0; tries < 5u; ++tries) {
++		uint8_t b0 = 0, b1 = 0, c0 = 0, c1 = 0;
++		if (sweet_spmi_read(0, addr, &b0) != 0 ||
++		    sweet_spmi_read(0, addr + 1u, &b1) != 0 ||
++		    sweet_spmi_read(0, cpAddr, &c0) != 0 ||
++		    sweet_spmi_read(0, cpAddr + 1u, &c1) != 0) {
++			return false;
++		}
++		if (b0 == c0 && b1 == c1) {
++			*out = (uint16_t)((unsigned)b0 | ((unsigned)b1 << 8));
++			return true;
++		}
++	}
++	return false;
++}
++
  void
  SweetBattery::poll(void)
  {
@@ -355,9 +401,9 @@ index 824c022..8dac499 100644
 -	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
 -	valid = valid && mv >= 2800 && mv <= 4600;
 +	/*
-+	 * ddv / PM660: qpnp-fg-gen3 BATT_INFO_VBATT_LSB at 0x41A0
-+	 * (BATT_VOLTAGE_NUMR=122070, DENR=1000 -> uV; /1000000 -> mV;
-+	 * note 0x8000 is ~3999 mV, NOT an invalid sentinel) plus smb2:
++	 * ddv / PM660: qpnp-fg-gen3 BATT_SOC_FG_MONOTONIC_SOC (0x4009/0x400A),
++	 * BATT_INFO_VBATT_LSB (0x41A0, 122070/1000 uV/LSB), BATT_INFO_IBATT_LSB
++	 * (0x41A2/0x41A8 shadow, 488281/1000 uA/LSB), plus smb2:
 +	 * USBIN_INT_RT_STS=0x1310, POWER_PATH_STATUS=0x160B,
 +	 * BATTERY_CHARGER_STATUS_1/2/7=0x1006/0x1007/0x100D.
 +	 */
@@ -386,33 +432,48 @@ index 824c022..8dac499 100644
 -	    !(error & 2u) && !(temperature & 0x0cu);
 -	/* Inhibit (0) does not by itself establish full capacity. */
 -	bool full = external && state == 5 && !(error & 2u);
--	int ma = 0;
++	unsigned state = charger & 7u; /* 0..4 = trickle..taper, 5 = terminate */
++	bool charging = capable && state <= 4u &&
++	    !(error & 0x73u) && !(temperature & 0x0cu);
++	bool full = external && state == 5u && !(error & 0x70u);
++
++	uint8_t msocRaw = 0;
++	unsigned msocPct = 0;
++	bool msocOk = ddvReadMsoc(&msocPct, &msocRaw) && (msocRaw > 0u || mv < 3200u);
++	static unsigned smoothMv = 0;
++	smoothMv = smoothMv ? ((smoothMv * 3u + mv + 2u) / 4u) : mv;
++	unsigned pct = full ? 100u : (msocOk ? msocPct : estimatePercent(smoothMv));
++
++	uint16_t rawCurrent = 0;
++	bool iOk = ddvReadShadowWord(0x41a2, 0x41a8, &rawCurrent);
+ 	int ma = 0;
 -	uint8_t subtype;
 -	uint16_t rawCurrent;
 -	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
 -	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
 -	    rawCurrent != 0x8000;
 -	if (currentValid) {
--		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
--		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
++	if (iOk) {
+ 		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
+ 		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
 -		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
-+	unsigned state = charger & 7u; /* 0..4 = trickle..taper, 5 = terminate */
-+	bool charging = capable && state <= 4u &&
-+	    !(error & 0x73u) && !(temperature & 0x0cu);
-+	bool full = external && state == 5u && !(error & 0x70u);
-+	unsigned pct = full ? 100 : estimatePercent(mv);
-+	publish(pct, mv, 0, external, capable, charging, full, true, false);
++		ma = -(int)(((int64_t)signedRaw * 488281) / 1000000);
++	}
++
++	publish(pct, mv, ma, external, capable, charging, full, true, iOk);
 +	static unsigned logs = 0;
-+	if (logs++ < 5u || logs % 4u == 0) {
-+		IOLog("SWEET BATTERY: pm660 %u%% mv=%u raw=%#x usb=%#x path=%#x chg=%#x err=%#x temp=%#x external=%d charging=%d full=%d\n",
-+		    pct, mv, rawVoltage, usb, path, charger, error, temperature, external, charging, full);
++	if (logs++ < 8u || logs % 4u == 0) {
++		IOLog("SWEET BATTERY: pm660 %u%% (%s) msoc=%d/%#x mv=%u(s=%u) i=%d/%#x/%dmA usb=%#x path=%#x chg=%#x err=%#x temp=%#x ext=%d cur=%d full=%d\n",
++		    pct, msocOk ? "msoc" : "mv-ema", msocOk, msocRaw, mv, smoothMv,
++		    iOk, rawCurrent, ma, usb, path, charger, error, temperature,
++		    external, charging, full);
  	}
 -	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
 -	    charging, full, true, currentValid);
  }
  
  void
-@@ -317,6 +329,35 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -317,6 +390,35 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
  	}
  }
  
@@ -448,7 +509,7 @@ index 824c022..8dac499 100644
  bool
  SweetBattery::start(IOService *provider)
  {
-@@ -324,23 +365,24 @@ SweetBattery::start(IOService *provider)
+@@ -324,23 +426,24 @@ SweetBattery::start(IOService *provider)
  		return false;
  	}
  	(void)sweet_cpufreq_max();
