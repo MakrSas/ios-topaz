@@ -1,0 +1,758 @@
+diff --git a/bsd/dev/sweet_ddv_keys.c b/bsd/dev/sweet_ddv_keys.c
+index bb14f42..a59ca86 100644
+--- a/bsd/dev/sweet_ddv_keys.c
++++ b/bsd/dev/sweet_ddv_keys.c
+@@ -4,9 +4,13 @@
+  *   Vol+         : PM660L SID 2 gpio@c600 (pin 7) RT_STS 0xc610 (active-low)
+  *   Assistant    : TLMM gpio75 (NORTH 0x0394b004) / gpio113 (SOUTH 0x03171004)
+  *
++ * All SPMI observer reads go through sweet_spmi_read() so they share the
++ * controller-wide lock with SweetBattery.
++ *
+  * Opt-in boot-args:
+  *   ddvkeys=1                enable driver (default 0)
+  *   ddvkeys_assist=75|113|0  TLMM GPIO mapped to Home/Menu (default 75; 0=log only)
++ *   ddvkeys_scan=0|1|2       1=scan TLMM inputs + PMIC GPIO inputs, 2=scan all
+  */
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -18,271 +22,332 @@
+ #include <sys/systm.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int sweet_spmi_init(void);
++extern int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ extern void sweet_hid_key(int key, int down);
+ void ddv_keys_init(void);
+ 
+-#define DDV_SPMI_CORE_PA     0x0800f000u
+-#define DDV_SPMI_CORE_SZ     0x00001000u
+-#define DDV_SPMI_OBS_PA      0x09400000u
+-#define DDV_SPMI_OBS_SZ      0x01000000u
+-#define DDV_SPMI_CNFG_PA     0x0800a000u
+-#define DDV_SPMI_CNFG_SZ     0x00003000u
+-
+-#define DDV_PPID_PON         0x008u
+-#define DDV_PPID_VOLUP       0x2c6u
+ #define DDV_PON_RT_STS       0x0810u
+ #define DDV_GPIO_SUBTYPE     0xc605u
+ #define DDV_GPIO_RT_STS      0xc610u
+ #define DDV_GPIO_MODE        0xc640u
+ #define DDV_GPIO_EN          0xc646u
+-#define DDV_NO_APID          0xffffu
+ 
+ #define DDV_TLMM_G75_PA      0x0394b000u
+ #define DDV_TLMM_G113_PA     0x03171000u
++#define DDV_TLMM_SOUTH_PA    0x03100000u
++#define DDV_TLMM_SOUTH_SZ    0x00072000u
++#define DDV_TLMM_CENTER_PA   0x03500000u
++#define DDV_TLMM_CENTER_SZ   0x00053000u
++#define DDV_TLMM_NORTH_PA    0x03900000u
++#define DDV_TLMM_NORTH_SZ    0x0004f000u
++#define DDV_TLMM_NGPIOS      114u
++#define DDV_SCAN_EDGE_CAP    6u
++#define DDV_SCAN_PMIC_MAX    26u
+ 
+-struct ddv_spmi_ch {
+-        uint16_t    apid;
+-        uint16_t    owner;
+-        uint32_t    page_off;
+-        vm_offset_t page_va;
++struct ddv_pmic_pin {
++	uint8_t sid;
++	uint8_t periph;
++	int8_t  prev;
++	uint8_t edges;
+ };
+ 
+-static vm_offset_t ddv_core, ddv_cnfg, ddv_g75, ddv_g113;
+-static struct ddv_spmi_ch ddv_pon_ch = { DDV_NO_APID, 0, 0, 0 };
+-static struct ddv_spmi_ch ddv_volup_ch = { DDV_NO_APID, 0, 0, 0 };
+-static bool ddv_is_v5, ddv_keys_started;
+-static uint32_t ddv_last_status;
++/* From pinctrl-sdm660.c PINGROUP(0..113): S=SOUTH, C=CENTER, N=NORTH. */
++static const char ddv_tlmm_tile[DDV_TLMM_NGPIOS + 1] =
++	"SSSSNSSSNNNNNNNNCCCCSSCC"
++	"NNNNCCCCSSSSSSSSSSSSSSSS"
++	"SSSSSNNSSSSNNNNNSSNNNNNN"
++	"NNNNNNNSSCCSSSSSSSSSSSSS"
++	"SSSSSSSSSSSSSSSSSS";
++
++static vm_offset_t ddv_g75, ddv_g113;
++static vm_offset_t ddv_tile_s, ddv_tile_c, ddv_tile_n;
++static bool ddv_keys_started, ddv_spmi_ok;
+ static int ddv_assist_gpio = 75;
++static int ddv_scan_mode;
+ static int ddv_keys_sleep_chan;
+ 
++static bool ddv_tlmm_watch[DDV_TLMM_NGPIOS];
++static int8_t ddv_tlmm_prev[DDV_TLMM_NGPIOS];
++static uint8_t ddv_tlmm_edges[DDV_TLMM_NGPIOS];
++static struct ddv_pmic_pin ddv_pmic_scan[DDV_SCAN_PMIC_MAX];
++static unsigned ddv_pmic_scan_n;
++
+ static uint32_t
+ ddv_rd(vm_offset_t base, uint32_t off)
+ {
+-        uint32_t v = *(volatile uint32_t *)(base + off);
+-        __asm__ volatile("dmb oshld" ::: "memory");
+-        return v;
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static vm_offset_t
++ddv_gpio_va(unsigned gpio)
++{
++	if (gpio >= DDV_TLMM_NGPIOS) {
++		return 0;
++	}
++	vm_offset_t base = 0;
++	switch (ddv_tlmm_tile[gpio]) {
++	case 'S': base = ddv_tile_s; break;
++	case 'C': base = ddv_tile_c; break;
++	case 'N': base = ddv_tile_n; break;
++	default: return 0;
++	}
++	return base ? (base + 0x1000u * gpio) : 0;
+ }
+ 
+ static void
+-ddv_spmi_init_ch(struct ddv_spmi_ch *ch, uint16_t ppid, uint32_t count)
++ddv_scan_init(void)
+ {
+-        uint32_t map_base = ddv_is_v5 ? 0x900u : 0x800u;
+-        uint16_t found = DDV_NO_APID;
+-        uint16_t found_owner = 0xffffu;
++	printf("DDV SCAN: starting mode=%d spmi_ok=%d\n", ddv_scan_mode, ddv_spmi_ok ? 1 : 0);
+ 
+-        for (uint32_t i = 0; i < count; ++i) {
+-                if (map_base + 4u * i + 4u > DDV_SPMI_CORE_SZ) {
+-                        break;
+-                }
+-                uint32_t map = ddv_rd(ddv_core, map_base + 4u * i);
+-                if (map == 0 || ((map >> 8) & 0xfffu) != ppid) {
+-                        continue;
+-                }
+-                uint32_t owner = ddv_rd(ddv_cnfg, 0x700u + 4u * i) & 7u;
+-                if (found == DDV_NO_APID || (found_owner != 0 && owner == 0)) {
+-                        found = (uint16_t)i;
+-                        found_owner = (uint16_t)owner;
+-                }
+-        }
+-        if (found == DDV_NO_APID) {
+-                return;
+-        }
+-        uint32_t obs_off = ddv_is_v5 ? (0x80u * (uint32_t)found) : (0x8000u * (uint32_t)found);
+-        if (obs_off + 0x20u > DDV_SPMI_OBS_SZ) {
+-                return;
+-        }
+-        ch->apid = found;
+-        ch->owner = found_owner;
+-        ch->page_off = obs_off & 0xfffu;
+-        ch->page_va = ml_io_map(DDV_SPMI_OBS_PA + (obs_off & ~0xfffu), 0x1000u);
++	if (ddv_spmi_ok) {
++		static const struct { unsigned sid, first, last; } ranges[2] = {
++			{ 0u, 0xc0u, 0xccu },
++			{ 2u, 0xc0u, 0xcbu },
++		};
++		for (unsigned r = 0; r < 2u; ++r) {
++			for (unsigned p = ranges[r].first; p <= ranges[r].last; ++p) {
++				unsigned sid = ranges[r].sid;
++				if (sid == 2u && p == 0xc6u) {
++					continue;
++				}
++				uint8_t rt = 0, sub = 0, mode = 0, en = 0;
++				if (sweet_spmi_read(sid, (p << 8) | 0x10u, &rt) != 0) {
++					continue;
++				}
++				bool sok = (sweet_spmi_read(sid, (p << 8) | 0x05u, &sub) == 0);
++				bool mok = (sweet_spmi_read(sid, (p << 8) | 0x40u, &mode) == 0);
++				bool eok = (sweet_spmi_read(sid, (p << 8) | 0x46u, &en) == 0);
++				printf("DDV SCAN: pmic s=%u p=%#x sub=%#x/%d mode=%#x/%d en=%#x/%d rt=%#x\n",
++				    sid, p, sub, sok, mode, mok, en, eok, rt);
++				bool is_in = mok && ((mode & 0x3u) == 0u || (mode & 0x3u) == 2u);
++				if ((ddv_scan_mode >= 2 || is_in) && ddv_pmic_scan_n < DDV_SCAN_PMIC_MAX) {
++					struct ddv_pmic_pin *pin = &ddv_pmic_scan[ddv_pmic_scan_n++];
++					pin->sid = (uint8_t)sid;
++					pin->periph = (uint8_t)p;
++					pin->prev = (int8_t)(!(rt & 1u));
++					pin->edges = 0;
++				}
++			}
++		}
++		printf("DDV SCAN: watching %u pmic gpios\n", ddv_pmic_scan_n);
++	}
++
++	ddv_tile_s = ml_io_map(DDV_TLMM_SOUTH_PA, DDV_TLMM_SOUTH_SZ);
++	ddv_tile_c = ml_io_map(DDV_TLMM_CENTER_PA, DDV_TLMM_CENTER_SZ);
++	ddv_tile_n = ml_io_map(DDV_TLMM_NORTH_PA, DDV_TLMM_NORTH_SZ);
++	unsigned watched = 0;
++	for (unsigned g = 0; g < DDV_TLMM_NGPIOS; ++g) {
++		ddv_tlmm_watch[g] = false;
++		ddv_tlmm_prev[g] = -1;
++		ddv_tlmm_edges[g] = 0;
++		if (g == 75u || g == 113u) {
++			continue;
++		}
++		vm_offset_t va = ddv_gpio_va(g);
++		if (!va) {
++			continue;
++		}
++		uint32_t cfg = ddv_rd(va, 0u);
++		uint32_t io = ddv_rd(va, 4u);
++		unsigned func = (cfg >> 2) & 0xfu;
++		unsigned oe = (cfg >> 9) & 1u;
++		if (ddv_scan_mode >= 2 || (func == 0u && oe == 0u)) {
++			ddv_tlmm_watch[g] = true;
++			ddv_tlmm_prev[g] = (int8_t)(!(io & 1u));
++			watched++;
++		}
++	}
++	printf("DDV SCAN: watching %u tlmm gpios (S=%d C=%d N=%d)\n",
++	    watched, ddv_tile_s != 0, ddv_tile_c != 0, ddv_tile_n != 0);
+ }
+ 
+-static bool
+-ddv_spmi_read(const struct ddv_spmi_ch *ch, uint16_t addr, uint8_t *out)
++static void
++ddv_scan_poll(void)
+ {
+-        if (ch->apid == DDV_NO_APID || ch->page_va == 0) {
+-                return false;
+-        }
+-        uint32_t off = ch->page_off;
+-        uint32_t cmd = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4);
+-        __asm__ volatile("dmb oshst" ::: "memory");
+-        *(volatile uint32_t *)(ch->page_va + off) = cmd;
+-        __asm__ volatile("dsb osh" ::: "memory");
+-        for (unsigned i = 0; i < 1000u; ++i) {
+-                ddv_last_status = ddv_rd(ch->page_va, off + 0x08u);
+-                if (ddv_last_status & 1u) {
+-                        if (ddv_last_status & 0x0eu) {
+-                                return false;
+-                        }
+-                        *out = (uint8_t)ddv_rd(ch->page_va, off + 0x18u);
+-                        return true;
+-                }
+-                delay(1);
+-        }
+-        return false;
++	for (unsigned g = 0; g < DDV_TLMM_NGPIOS; ++g) {
++		if (!ddv_tlmm_watch[g] || ddv_tlmm_edges[g] >= DDV_SCAN_EDGE_CAP) {
++			continue;
++		}
++		vm_offset_t va = ddv_gpio_va(g);
++		if (!va) {
++			continue;
++		}
++		uint32_t io = ddv_rd(va, 4u);
++		int down = !(io & 1u);
++		if (down != ddv_tlmm_prev[g]) {
++			uint32_t cfg = ddv_rd(va, 0u);
++			ddv_tlmm_prev[g] = (int8_t)down;
++			ddv_tlmm_edges[g]++;
++			printf("DDV SCAN: tlmm gpio%u(%c) down=%d cfg=%#x io=%#x%s\n",
++			    g, ddv_tlmm_tile[g], down, cfg, io,
++			    ddv_tlmm_edges[g] >= DDV_SCAN_EDGE_CAP ? " (muted)" : "");
++		}
++	}
++	if (!ddv_spmi_ok) {
++		return;
++	}
++	for (unsigned i = 0; i < ddv_pmic_scan_n; ++i) {
++		struct ddv_pmic_pin *pin = &ddv_pmic_scan[i];
++		if (pin->edges >= DDV_SCAN_EDGE_CAP) {
++			continue;
++		}
++		uint8_t rt = 0;
++		if (sweet_spmi_read(pin->sid, ((unsigned)pin->periph << 8) | 0x10u, &rt) != 0) {
++			continue;
++		}
++		int down = !(rt & 1u);
++		if (down != pin->prev) {
++			pin->prev = (int8_t)down;
++			pin->edges++;
++			printf("DDV SCAN: pmic s=%u p=%#x down=%d rt=%#x%s\n",
++			    pin->sid, pin->periph, down, rt,
++			    pin->edges >= DDV_SCAN_EDGE_CAP ? " (muted)" : "");
++		}
++	}
+ }
+ 
+ static void
+ ddv_keys_wait(void)
+ {
+-        uint64_t deadline;
+-        clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
+-        (void)assert_wait_deadline(&ddv_keys_sleep_chan, THREAD_UNINT, deadline);
+-        thread_block(THREAD_CONTINUE_NULL);
++	uint64_t deadline;
++	clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&ddv_keys_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+ static void
+ ddv_keys_thread(void *arg, wait_result_t result)
+ {
+-        int state[4] = {0, 0, 0, 0};
+-        int g_raw[2] = {-1, -1};
+-        bool have_pon = false, have_volup = false;
+-        unsigned errors = 0;
+-        const int gnums[2] = {75, 113};
+-        const vm_offset_t gvas[2] = {ddv_g75, ddv_g113};
++	int state[4] = {0, 0, 0, 0};
++	int g_raw[2] = {-1, -1};
++	bool have_pon = false, have_volup = false;
++	unsigned errors = 0;
++	const int gnums[2] = {75, 113};
++	const vm_offset_t gvas[2] = {ddv_g75, ddv_g113};
+ 
+-        (void)arg;
+-        (void)result;
++	(void)arg;
++	(void)result;
+ 
+-        for (;;) {
+-                uint8_t pon = 0, volup = 0;
+-                bool pok = ddv_spmi_read(&ddv_pon_ch, DDV_PON_RT_STS, &pon);
+-                bool vok = ddv_spmi_read(&ddv_volup_ch, DDV_GPIO_RT_STS, &volup);
++	for (;;) {
++		if (ddv_spmi_ok) {
++			uint8_t pon = 0, volup = 0;
++			bool pok = (sweet_spmi_read(0u, DDV_PON_RT_STS, &pon) == 0);
++			bool vok = (sweet_spmi_read(2u, DDV_GPIO_RT_STS, &volup) == 0);
+ 
+-                if (pok) {
+-                        int p = !!(pon & 1u);
+-                        int vd = !!(pon & 2u);
+-                        if (!have_pon) {
+-                                state[0] = p;
+-                                state[2] = vd;
+-                                have_pon = true;
+-                        } else {
+-                                if (p != state[0]) {
+-                                        state[0] = p;
+-                                        printf("DDV KEYS: power down=%d pon=%#x\n", p, pon);
+-                                        sweet_hid_key(0, p);
+-                                }
+-                                if (vd != state[2]) {
+-                                        state[2] = vd;
+-                                        printf("DDV KEYS: vol- down=%d pon=%#x\n", vd, pon);
+-                                        sweet_hid_key(2, vd);
+-                                }
+-                        }
+-                }
+-                if (vok) {
+-                        int vu = !(volup & 1u);
+-                        if (!have_volup) {
+-                                state[1] = vu;
+-                                have_volup = true;
+-                        } else if (vu != state[1]) {
+-                                state[1] = vu;
+-                                printf("DDV KEYS: vol+ down=%d c610=%#x\n", vu, volup);
+-                                sweet_hid_key(1, vu);
+-                        }
+-                }
+-                if ((ddv_pon_ch.apid != DDV_NO_APID && !pok) ||
+-                    (ddv_volup_ch.apid != DDV_NO_APID && !vok)) {
+-                        if ((errors++ % 250u) == 0) {
+-                                printf("DDV KEYS: spmi err pok=%d vok=%d status=%#x\n",
+-                                    pok, vok, ddv_last_status);
+-                        }
+-                } else {
+-                        errors = 0;
+-                }
++			if (pok) {
++				int p = !!(pon & 1u);
++				int vd = !!(pon & 2u);
++				if (!have_pon) {
++					state[0] = p;
++					state[2] = vd;
++					have_pon = true;
++				} else {
++					if (p != state[0]) {
++						state[0] = p;
++						printf("DDV KEYS: power down=%d pon=%#x\n", p, pon);
++						sweet_hid_key(0, p);
++					}
++					if (vd != state[2]) {
++						state[2] = vd;
++						printf("DDV KEYS: vol- down=%d pon=%#x\n", vd, pon);
++						sweet_hid_key(2, vd);
++					}
++				}
++			}
++			if (vok) {
++				int vu = !(volup & 1u);
++				if (!have_volup) {
++					state[1] = vu;
++					have_volup = true;
++				} else if (vu != state[1]) {
++					state[1] = vu;
++					printf("DDV KEYS: vol+ down=%d c610=%#x\n", vu, volup);
++					sweet_hid_key(1, vu);
++				}
++			}
++			if (!pok || !vok) {
++				if ((errors++ % 250u) == 0) {
++					printf("DDV KEYS: spmi err pok=%d vok=%d\n", pok, vok);
++				}
++			} else {
++				errors = 0;
++			}
++		}
+ 
+-                for (int i = 0; i < 2; ++i) {
+-                        if (gvas[i] == 0) {
+-                                continue;
+-                        }
+-                        uint32_t io = ddv_rd(gvas[i], 4u);
+-                        int down = !(io & 1u);
+-                        if (g_raw[i] < 0) {
+-                                g_raw[i] = down;
+-                                if (ddv_assist_gpio == gnums[i]) {
+-                                        state[3] = down;
+-                                }
+-                        } else if (down != g_raw[i]) {
+-                                g_raw[i] = down;
+-                                printf("DDV KEYS: tlmm gpio%d down=%d io=%#x\n",
+-                                    gnums[i], down, io);
+-                                if (ddv_assist_gpio == gnums[i] && down != state[3]) {
+-                                        state[3] = down;
+-                                        sweet_hid_key(3, down);
+-                                }
+-                        }
+-                }
+-                ddv_keys_wait();
+-        }
++		for (int i = 0; i < 2; ++i) {
++			if (gvas[i] == 0) {
++				continue;
++			}
++			uint32_t io = ddv_rd(gvas[i], 4u);
++			int down = !(io & 1u);
++			if (g_raw[i] < 0) {
++				g_raw[i] = down;
++				if (ddv_assist_gpio == gnums[i]) {
++					state[3] = down;
++				}
++			} else if (down != g_raw[i]) {
++				g_raw[i] = down;
++				printf("DDV KEYS: tlmm gpio%d down=%d io=%#x\n",
++				    gnums[i], down, io);
++				if (ddv_assist_gpio == gnums[i] && down != state[3]) {
++					state[3] = down;
++					sweet_hid_key(3, down);
++				}
++			}
++		}
++		if (ddv_scan_mode > 0) {
++			ddv_scan_poll();
++		}
++		ddv_keys_wait();
++	}
+ }
+ 
+ void
+ ddv_keys_init(void)
+ {
+-        int enabled = 0;
+-        thread_t th;
++	int enabled = 0;
++	thread_t th;
+ 
+-        if (ddv_keys_started) {
+-                return;
+-        }
+-        ddv_keys_started = true;
+-        (void)PE_parse_boot_argn("ddvkeys", &enabled, sizeof(enabled));
+-        if (!enabled) {
+-                return;
+-        }
+-        (void)PE_parse_boot_argn("ddvkeys_assist", &ddv_assist_gpio, sizeof(ddv_assist_gpio));
++	if (ddv_keys_started) {
++		return;
++	}
++	ddv_keys_started = true;
++	(void)PE_parse_boot_argn("ddvkeys", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	(void)PE_parse_boot_argn("ddvkeys_assist", &ddv_assist_gpio, sizeof(ddv_assist_gpio));
++	(void)PE_parse_boot_argn("ddvkeys_scan", &ddv_scan_mode, sizeof(ddv_scan_mode));
+ 
+-        ddv_g75 = ml_io_map(DDV_TLMM_G75_PA, 0x1000u);
+-        ddv_g113 = ml_io_map(DDV_TLMM_G113_PA, 0x1000u);
+-        ddv_core = ml_io_map(DDV_SPMI_CORE_PA, DDV_SPMI_CORE_SZ);
+-        ddv_cnfg = ml_io_map(DDV_SPMI_CNFG_PA, DDV_SPMI_CNFG_SZ);
++	ddv_g75 = ml_io_map(DDV_TLMM_G75_PA, 0x1000u);
++	ddv_g113 = ml_io_map(DDV_TLMM_G113_PA, 0x1000u);
++	ddv_spmi_ok = (sweet_spmi_init() == 0);
+ 
+-        uint32_t ver = 0, count = 0;
+-        const char *mode = "none";
+-        if (ddv_core && ddv_cnfg) {
+-                ver = ddv_rd(ddv_core, 0u);
+-                if (ver >= 0x20010000u && ver < 0x50000000u) {
+-                        ddv_is_v5 = false;
+-                        count = 512u;
+-                        mode = "v2/v3";
+-                } else if (ver >= 0x50000000u && ver < 0x70000000u) {
+-                        ddv_is_v5 = true;
+-                        count = ddv_rd(ddv_core, 4u) & 0x7ffu;
+-                        if (count > 448u) {
+-                                printf("DDV KEYS: v5 count=%u capped to 448 (core=0x1000)\n", count);
+-                                count = 448u;
+-                        }
+-                        mode = "v5";
+-                } else {
+-                        printf("DDV KEYS: unsupported SPMI arbiter ver=%#x (TLMM still polled)\n", ver);
+-                }
+-                if (count > 0) {
+-                        ddv_spmi_init_ch(&ddv_pon_ch, DDV_PPID_PON, count);
+-                        ddv_spmi_init_ch(&ddv_volup_ch, DDV_PPID_VOLUP, count);
+-                }
+-        } else {
+-                printf("DDV KEYS: SPMI MMIO map failed\n");
+-        }
++	uint8_t pon = 0, volup = 0, sub = 0, gmode = 0, gen = 0;
++	bool pok = ddv_spmi_ok && (sweet_spmi_read(0u, DDV_PON_RT_STS, &pon) == 0);
++	bool vok = ddv_spmi_ok && (sweet_spmi_read(2u, DDV_GPIO_RT_STS, &volup) == 0);
++	bool sok = ddv_spmi_ok && (sweet_spmi_read(2u, DDV_GPIO_SUBTYPE, &sub) == 0);
++	bool mok = ddv_spmi_ok && (sweet_spmi_read(2u, DDV_GPIO_MODE, &gmode) == 0);
++	bool eok = ddv_spmi_ok && (sweet_spmi_read(2u, DDV_GPIO_EN, &gen) == 0);
+ 
+-        uint8_t pon = 0, volup = 0, sub = 0, gmode = 0, gen = 0;
+-        bool pok = ddv_spmi_read(&ddv_pon_ch, DDV_PON_RT_STS, &pon);
+-        bool vok = ddv_spmi_read(&ddv_volup_ch, DDV_GPIO_RT_STS, &volup);
+-        bool sok = ddv_spmi_read(&ddv_volup_ch, DDV_GPIO_SUBTYPE, &sub);
+-        bool mok = ddv_spmi_read(&ddv_volup_ch, DDV_GPIO_MODE, &gmode);
+-        bool eok = ddv_spmi_read(&ddv_volup_ch, DDV_GPIO_EN, &gen);
++	printf("DDV KEYS: spmi_ok=%d pon=%#x/%d c610=%#x/%d sub=%#x/%d mode=%#x/%d en=%#x/%d assist=gpio%d scan=%d\n",
++	    ddv_spmi_ok ? 1 : 0, pon, pok, volup, vok, sub, sok, gmode, mok, gen, eok,
++	    ddv_assist_gpio, ddv_scan_mode);
++	printf("DDV KEYS: g75 cfg=%#x io=%#x | g113 cfg=%#x io=%#x\n",
++	    ddv_g75 ? ddv_rd(ddv_g75, 0u) : 0u, ddv_g75 ? ddv_rd(ddv_g75, 4u) : 0u,
++	    ddv_g113 ? ddv_rd(ddv_g113, 0u) : 0u, ddv_g113 ? ddv_rd(ddv_g113, 4u) : 0u);
+ 
+-        printf("DDV KEYS: arb=%#x(%s) cnt=%u pon_apid=%u(own=%u) volup_apid=%u(own=%u) "
+-            "pon=%#x/%d c610=%#x/%d sub=%#x/%d mode=%#x/%d en=%#x/%d assist=gpio%d\n",
+-            ver, mode, count, ddv_pon_ch.apid, ddv_pon_ch.owner,
+-            ddv_volup_ch.apid, ddv_volup_ch.owner,
+-            pon, pok, volup, vok, sub, sok, gmode, mok, gen, eok, ddv_assist_gpio);
+-        printf("DDV KEYS: g75 cfg=%#x io=%#x | g113 cfg=%#x io=%#x\n",
+-            ddv_g75 ? ddv_rd(ddv_g75, 0u) : 0u, ddv_g75 ? ddv_rd(ddv_g75, 4u) : 0u,
+-            ddv_g113 ? ddv_rd(ddv_g113, 0u) : 0u, ddv_g113 ? ddv_rd(ddv_g113, 4u) : 0u);
++	if (ddv_scan_mode > 0) {
++		ddv_scan_init();
++	}
+ 
+-        kern_return_t kr = kernel_thread_start(ddv_keys_thread, NULL, &th);
+-        if (kr == KERN_SUCCESS) {
+-                thread_deallocate(th);
+-        } else {
+-                printf("DDV KEYS: kernel_thread_start failed %d\n", kr);
+-        }
++	kern_return_t kr = kernel_thread_start(ddv_keys_thread, NULL, &th);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		printf("DDV KEYS: kernel_thread_start failed %d\n", kr);
++	}
+ }
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 112926c..ceae472 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -1,9 +1,10 @@
+ /*
+- * SPMI observer reads for the ddv (SDM660 / PM660) battery blocks.
+- * Arbiter version handling and per-APID 4 KiB observer mappings match
+- * sweet_ddv_keys.c (0173). Observer reads only; no PMIC writes.
+- * Allow-list: smb2 CHGR (0x10), USBIN (0x13), MISC (0x16), and
+- * PM660 fg-batt-soc (0x40) and fg-batt-info (0x41).
++ * Shared, serialized SPMI observer reads for ddv (SDM660 / PM660 / PM660L).
++ * Atomic init and controller-wide read serialization prevent observer
++ * cross-talk between SweetBattery and ddv_keys. Observer reads only.
++ * Allow-list: sid=0 PON (0x08), smb2 (0x10/0x13/0x16), FG (0x40/0x41),
++ * and read-only GPIO regs (0x05/0x10/0x40/0x46) on sid=0 0xc0..0xcc and
++ * sid=2 0xc0..0xcb.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -21,7 +22,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ #define SP_OBS_PA  0x09400000u
+ #define SP_OBS_SZ  0x01000000u
+ #define SP_NO_APID 0xffffu
+-#define SP_CACHE_N 8u
++#define SP_CACHE_N 40u
+ 
+ struct sp_ch {
+ 	unsigned ppid;
+@@ -33,11 +34,26 @@ struct sp_ch {
+ };
+ 
+ static vm_offset_t sp_core, sp_cfg;
+-static IOLock *sp_lock;
++static volatile uint32_t sp_busy;
++static volatile int sp_init_state; /* 0=uninit, 1=initing, 2=ready, -1=fail */
+ static unsigned sp_count, sp_cache_n, sp_err_logs;
+-static bool sp_attempted, sp_ready, sp_v5;
++static bool sp_v5;
+ static struct sp_ch sp_cache[SP_CACHE_N];
+ 
++static void
++sp_acquire(void)
++{
++	while (__atomic_exchange_n(&sp_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
++		delay(10);
++	}
++}
++
++static void
++sp_release(void)
++{
++	__atomic_store_n(&sp_busy, 0u, __ATOMIC_RELEASE);
++}
++
+ static uint32_t
+ sp_rd(vm_offset_t base, unsigned off)
+ {
+@@ -50,10 +66,27 @@ static bool
+ sp_allowed(unsigned sid, unsigned addr)
+ {
+ 	unsigned peripheral = addr >> 8;
+-	return sid == 0 && addr <= 0xffffu &&
+-	    (peripheral == 0x10u || peripheral == 0x13u ||
+-	     peripheral == 0x16u || peripheral == 0x40u ||
+-	     peripheral == 0x41u);
++	unsigned off = addr & 0xffu;
++	if (addr > 0xffffu) {
++		return false;
++	}
++	if (sid == 0u) {
++		if (peripheral == 0x08u || peripheral == 0x10u ||
++		    peripheral == 0x13u || peripheral == 0x16u ||
++		    peripheral == 0x40u || peripheral == 0x41u) {
++			return true;
++		}
++		if (peripheral >= 0xc0u && peripheral <= 0xccu) {
++			return off == 0x05u || off == 0x10u ||
++			       off == 0x40u || off == 0x46u;
++		}
++		return false;
++	}
++	if (sid == 2u && peripheral >= 0xc0u && peripheral <= 0xcbu) {
++		return off == 0x05u || off == 0x10u ||
++		       off == 0x40u || off == 0x46u;
++	}
++	return false;
+ }
+ 
+ static uint16_t
+@@ -132,19 +165,28 @@ sp_get_ch(unsigned ppid)
+ int
+ sweet_spmi_init(void)
+ {
+-	if (sp_attempted) {
+-		return sp_ready ? 0 : -1;
+-	}
+-	sp_attempted = true;
+-	sp_lock = IOLockAlloc();
+-	if (!sp_lock) {
+-		printf("SWEET BATTERY: SPMI lock alloc failed\n");
+-		return -1;
++	for (;;) {
++		int st = __atomic_load_n(&sp_init_state, __ATOMIC_ACQUIRE);
++		if (st == 2) {
++			return 0;
++		}
++		if (st == -1) {
++			return -1;
++		}
++		if (st == 0) {
++			int expected = 0;
++			if (__atomic_compare_exchange_n(&sp_init_state, &expected, 1,
++			    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				break;
++			}
++		}
++		delay(100);
+ 	}
+ 	vm_offset_t core = ml_io_map(SP_CORE_PA, SP_CORE_SZ);
+ 	vm_offset_t cfg = ml_io_map(SP_CFG_PA, SP_CFG_SZ);
+ 	if (!core || !cfg) {
+ 		printf("SWEET BATTERY: SPMI core/cfg mapping failed\n");
++		__atomic_store_n(&sp_init_state, -1, __ATOMIC_RELEASE);
+ 		return -1;
+ 	}
+ 	uint32_t arb_version = sp_rd(core, 0u);
+@@ -164,16 +206,18 @@ sweet_spmi_init(void)
+ 		mode = "v5";
+ 	} else {
+ 		printf("SWEET BATTERY: unsupported SPMI arb=%#x\n", arb_version);
++		__atomic_store_n(&sp_init_state, -1, __ATOMIC_RELEASE);
+ 		return -1;
+ 	}
+ 	if (!count) {
+ 		printf("SWEET BATTERY: SPMI arb=%#x zero APIDs\n", arb_version);
++		__atomic_store_n(&sp_init_state, -1, __ATOMIC_RELEASE);
+ 		return -1;
+ 	}
+ 	sp_core = core;
+ 	sp_cfg = cfg;
+ 	sp_count = count;
+-	sp_ready = true;
++	__atomic_store_n(&sp_init_state, 2, __ATOMIC_RELEASE);
+ 	printf("SWEET BATTERY: SPMI arb=%#x(%s) v5=%d APIDs=%u, observer reads only\n",
+ 	    arb_version, mode, sp_v5 ? 1 : 0, sp_count);
+ 	return 0;
+@@ -182,13 +226,14 @@ sweet_spmi_init(void)
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+-	if (!sp_ready || !sp_lock || !out || !sp_allowed(sid, addr)) {
++	if (__atomic_load_n(&sp_init_state, __ATOMIC_ACQUIRE) != 2 ||
++	    !out || !sp_allowed(sid, addr)) {
+ 		return -1;
+ 	}
+-	IOLockLock(sp_lock);
++	sp_acquire();
+ 	struct sp_ch *ch = sp_get_ch((sid << 8) | (addr >> 8));
+ 	if (!ch || ch->poisoned || ch->apid == SP_NO_APID || !ch->page_va) {
+-		IOLockUnlock(sp_lock);
++		sp_release();
+ 		return -1;
+ 	}
+ 	unsigned off = ch->page_off;
+@@ -202,22 +247,22 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 		if (status & 1u) {
+ 			if (status & 0x0eu) {
+ 				if (sp_err_logs++ < 8u) {
+-					printf("SWEET BATTERY: SPMI err sid=%u addr=%#x APID=%u status=%#x\n",
++					printf("SWEET SPMI: err sid=%u addr=%#x APID=%u status=%#x\n",
+ 					    sid, addr, ch->apid, status);
+ 				}
+-				IOLockUnlock(sp_lock);
++				sp_release();
+ 				return -1;
+ 			}
+ 			*out = (uint8_t)sp_rd(ch->page_va, off + 0x18u);
+-			IOLockUnlock(sp_lock);
++			sp_release();
+ 			return 0;
+ 		}
+ 		delay(1);
+ 	}
+ 	ch->poisoned = true;
+-	printf("SWEET BATTERY: SPMI timeout sid=%u addr=%#x APID=%u status=%#x disabled\n",
++	printf("SWEET SPMI: timeout sid=%u addr=%#x APID=%u status=%#x disabled\n",
+ 	    sid, addr, ch->apid, status);
+-	IOLockUnlock(sp_lock);
++	sp_release();
+ 	return -1;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
