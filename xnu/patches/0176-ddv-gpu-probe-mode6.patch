@@ -1,10 +1,8 @@
-From: ddv <ddv@topaz>
-Date: Sun, 20 Dec 2026 13:00:00 +0000
-Subject: [PATCH] topaz-0176: ddvgpu=6 liveness, trust-bypass, SMMU CB0 check
-
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+index d97c369..14604db 100644
 --- a/bsd/dev/ddv_gpu_probe.c
 +++ b/bsd/dev/ddv_gpu_probe.c
-@@ -160,6 +160,53 @@ ddv_gpu_dump_rbbm(void)
+@@ -166,6 +166,63 @@ ddv_gpu_dump_rbbm(void)
  	printf("DDV GPU RBBM: INT0=%#x STATUS=%#x STATUS3=%#x\n", int0, st, st3);
  }
  
@@ -14,7 +12,11 @@ Subject: [PATCH] topaz-0176: ddvgpu=6 liveness, trust-bypass, SMMU CB0 check
 +{
 +	vm_offset_t gpu = ml_io_map(DDV_GPU_PA, DDV_GPU_SIZE);
 +	vm_offset_t smmu = ml_io_map(DDV_SMMU_PA, DDV_SMMU_SIZE);
-+	if (gpu == 0 || smmu == 0) return;
++
++	if (gpu == 0 || smmu == 0) {
++		printf("DDV GPU: mode 6: ml_io_map failed\n");
++		return;
++	}
 +
 +	/* INT_0_MASK: reg 0x38 -> byte 0xE0. Write/readback proves the register interface is live. */
 +	uint32_t mask_orig = ddv_gpu_rd32(gpu, 0x0e0u);
@@ -33,16 +35,19 @@ Subject: [PATCH] topaz-0176: ddvgpu=6 liveness, trust-bypass, SMMU CB0 check
 +	printf("DDV GPU TRUST: SECVID_TRUST_CNTL orig=%#x after0=%#x writable=%d\n",
 +	    trust_orig, trust_test, trust_test == 0);
 +
-+	/* Perfctr: SEL_0 reg 0x46b->0x11AC = 1 (ALWAYS_ON); CNTL reg 0x464->0x1190 = 1.
++	/* Perfctr: SEL_0 reg 0x46b -> 0x11AC = 1 (ALWAYS_ON); CNTL reg 0x464 -> 0x1190 = 1.
 +	 * RBBM_0_LO/HI reg 0x3b0/0x3b1 -> 0xEC0/0xEC4. */
 +	ddv_gpu_wr32(gpu, 0x11acu, 1);
 +	ddv_gpu_wr32(gpu, 0x1190u, 1);
 +	ddv_gpu_mb();
-+	uint32_t t0_lo = ddv_gpu_rd32(gpu, 0x0ec0u), t0_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
++	uint32_t t0_lo = ddv_gpu_rd32(gpu, 0x0ec0u);
++	uint32_t t0_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
 +	ddv_gpu_udelay(1000);
-+	uint32_t t1_lo = ddv_gpu_rd32(gpu, 0x0ec0u), t1_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
++	uint32_t t1_lo = ddv_gpu_rd32(gpu, 0x0ec0u);
++	uint32_t t1_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
 +	ddv_gpu_udelay(9000);
-+	uint32_t t2_lo = ddv_gpu_rd32(gpu, 0x0ec0u), t2_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
++	uint32_t t2_lo = ddv_gpu_rd32(gpu, 0x0ec0u);
++	uint32_t t2_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
 +	printf("DDV GPU PERF: RBBM_0 0ms=%#x:%#x 1ms=%#x:%#x 10ms=%#x:%#x\n",
 +	    t0_hi, t0_lo, t1_hi, t1_lo, t2_hi, t2_lo);
 +
@@ -61,7 +66,7 @@ Subject: [PATCH] topaz-0176: ddvgpu=6 liveness, trust-bypass, SMMU CB0 check
  void
  ddv_gpu_probe_init(void)
  {
-@@ -242,6 +289,10 @@ ddv_gpu_probe_init(void)
+@@ -298,6 +355,10 @@ ddv_gpu_probe_init(void)
  		return;
  	}
  	ddv_gpu_dump_rbbm();
