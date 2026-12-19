@@ -1,13 +1,13 @@
-From 9700c2613cb598a8d153e03d20a316c372b619e9 Mon Sep 17 00:00:00 2001
+From 57cdf6f36de457bb128232b239d8b395156bff80 Mon Sep 17 00:00:00 2001
 From: ddv <ddv@local>
-Date: Fri, 18 Dec 2026 22:27:47 +0100
-Subject: [PATCH] ddv-0174: PM660 battery with lazy SPMI init and verified
- smb2/fg-gen3 regs
+Date: Sat, 19 Dec 2026 08:21:42 +0100
+Subject: [PATCH] ddv-0174: poll PM660 battery on kernel_thread_start with lazy
+ SPMI init
 
 ---
  bsd/dev/sweet_spmi.c              | 182 +++++++++++++++++++++++-------
- iokit/Kernel/arm/SweetBattery.cpp |  96 +++++++++-------
- 2 files changed, 192 insertions(+), 86 deletions(-)
+ iokit/Kernel/arm/SweetBattery.cpp | 150 +++++++++++++++---------
+ 2 files changed, 235 insertions(+), 97 deletions(-)
 
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 index 1981490..21ff551 100644
@@ -272,31 +272,45 @@ index 1981490..21ff551 100644
  	return -1;
  }
 diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
-index 824c022..4c34f8e 100644
+index 824c022..8dac499 100644
 --- a/iokit/Kernel/arm/SweetBattery.cpp
 +++ b/iokit/Kernel/arm/SweetBattery.cpp
-@@ -30,8 +30,9 @@ public:
+@@ -12,6 +12,7 @@
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
++#include <kern/thread.h>
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+@@ -27,11 +28,13 @@ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
++	void pollThread(void);
  private:
  	IOWorkLoop *fLoop;
  	IOTimerEventSource *fTimer;
 -	bool fTimerAdded, fRunning, fReal;
+-	int fLastMode;
 +	bool fTimerAdded, fRunning, fReal, fSpmiAttempted;
- 	int fLastMode;
++	int fLastMode, fArgRc, fArgVal;
 +	unsigned fFailLogs;
  	void putNumber(const char *key, UInt32 value);
  	void putBool(const char *key, bool value);
  	void publish(unsigned percent, unsigned mv, int ma, bool external,
-@@ -56,7 +57,8 @@ SweetBattery::init(OSDictionary *dictionary)
+@@ -56,7 +59,9 @@ SweetBattery::init(OSDictionary *dictionary)
  	}
  	fLoop = NULL;
  	fTimer = NULL;
 -	fTimerAdded = fRunning = fReal = false;
 +	fTimerAdded = fRunning = fReal = fSpmiAttempted = false;
++	fArgRc = fArgVal = 0;
 +	fFailLogs = 0;
  	if (dictionary) {
  		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
  		if (!it) {
-@@ -159,7 +161,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -159,7 +164,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
  	int mode = measured ? 1 : 0;
  	if (mode != fLastMode) {
  		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
@@ -305,7 +319,7 @@ index 824c022..4c34f8e 100644
  		    percent, mv, external, charging);
  		fLastMode = mode;
  	}
-@@ -260,51 +262,58 @@ SweetBattery::pollTopaz(void)
+@@ -260,51 +265,58 @@ SweetBattery::pollTopaz(void)
  void
  SweetBattery::poll(void)
  {
@@ -388,8 +402,8 @@ index 824c022..4c34f8e 100644
 +	bool full = external && state == 5u && !(error & 0x70u);
 +	unsigned pct = full ? 100 : estimatePercent(mv);
 +	publish(pct, mv, 0, external, capable, charging, full, true, false);
-+	static unsigned logs;
-+	if (logs++ % 10 == 0) {
++	static unsigned logs = 0;
++	if (logs++ < 5u || logs % 4u == 0) {
 +		IOLog("SWEET BATTERY: pm660 %u%% mv=%u raw=%#x usb=%#x path=%#x chg=%#x err=%#x temp=%#x external=%d charging=%d full=%d\n",
 +		    pct, mv, rawVoltage, usb, path, charger, error, temperature, external, charging, full);
  	}
@@ -398,40 +412,80 @@ index 824c022..4c34f8e 100644
  }
  
  void
-@@ -313,7 +322,9 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
- 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
- 	if (self && self->fRunning) {
- 		self->poll();
--		sender->setTimeoutMS(10000);
-+		if (self->fReal) {
-+			sender->setTimeoutMS(30000);
-+		}
+@@ -317,6 +329,35 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
  	}
  }
  
-@@ -324,21 +335,20 @@ SweetBattery::start(IOService *provider)
++void
++SweetBattery::pollThread(void)
++{
++	IOSleep(20000);
++	IOLog("SWEET BATTERY: thread wake rc=%d real=%d fReal=%d\n",
++	    fArgRc, fArgVal, fReal);
++	if (fReal && fRunning) {
++		poll();
++		while (fReal && fRunning) {
++			IOSleep(15000);
++			if (fReal && fRunning) {
++				poll();
++			}
++		}
++	}
++	release();
++	thread_terminate(current_thread());
++}
++
++extern "C" {
++static void
++sweet_battery_thread_entry(void *arg, wait_result_t wr)
++{
++	(void)wr;
++	SweetBattery *self = (SweetBattery *)arg;
++	self->pollThread();
++}
++}
++
+ bool
+ SweetBattery::start(IOService *provider)
+ {
+@@ -324,23 +365,24 @@ SweetBattery::start(IOService *provider)
  		return false;
  	}
  	(void)sweet_cpufreq_max();
 -	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
-+	int real = 0;   /* opt-in via sweetbattery=1; defer SPMI init past early boot */
- 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+-	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
 -	fReal = real == 1 && sweet_i2c1_init() == 0;
-+	fReal = (real == 1);
++	int real = 0;   /* opt-in via sweetbattery=1; defer SPMI init past early boot */
++	int rc = PE_parse_boot_argn("sweetbattery", &real, sizeof(real)) ? 1 : 0;
++	fArgRc = rc;
++	fArgVal = real;
++	fReal = (rc != 0 && real == 1);
  	/* Publish a complete source BEFORE registerService wakes powerd. */
 -	poll();
-+	publish(100, 4200, 0, true, true, false, true, false, false);
- 	if (fReal) {
- 		fLoop = IOWorkLoop::workLoop();
- 		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
- 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
- 			fTimerAdded = true;
- 			fRunning = true;
+-	if (fReal) {
+-		fLoop = IOWorkLoop::workLoop();
+-		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+-		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+-			fTimerAdded = true;
+-			fRunning = true;
 -			fTimer->setTimeoutMS(10000);
-+			fTimer->setTimeoutMS(30000);
- 		} else {
- 			fReal = false;
+-		} else {
+-			fReal = false;
 -			poll();
- 			IOLog("SWEET BATTERY: timer unavailable; static fallback\n");
- 		}
+-			IOLog("SWEET BATTERY: timer unavailable; static fallback\n");
+-		}
++	publish(100, 4200, 0, true, true, false, true, false, false);
++	fRunning = true;
++	retain();
++	thread_t th = THREAD_NULL;
++	kern_return_t kr = kernel_thread_start(sweet_battery_thread_entry, this, &th);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		fRunning = false;
++		fReal = false;
++		release();
++		IOLog("SWEET BATTERY: thread start failed kr=%d; static fallback\n", kr);
  	}
+ 	registerService();
+ 	return true;
