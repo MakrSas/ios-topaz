@@ -1,0 +1,108 @@
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+new file mode 100644
+index 0000000..ff5746b
+--- /dev/null
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -0,0 +1,90 @@
++/*
++ * TopazAdreno: Adreno 512 GPU driver for Nokia 7.2 (SDM660)
++ * Publishes "RedwoodGPU" IOKit service for Mesa freedreno integration
++ */
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <libkern/libkern.h>
++
++#define REDWOOD_GPU_SURFACE     0x7e
++#define REDWOOD_GPU_DESCRIBE    0xffffffffu
++
++struct redwood_drm_surface {
++    uint32_t surface;
++    uint32_t handle;
++    uint64_t size;
++};
++
++class TopazAdrenoUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(TopazAdrenoUserClient);
++private:
++    IOService *fProvider;
++public:
++    bool start(IOService *provider) override {
++        if (!IOUserClient::start(provider)) return false;
++        fProvider = provider;
++        return true;
++    }
++
++    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
++        return kIOReturnUnsupported; 
++    }
++
++    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, 
++                            IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override {
++        if (selector == REDWOOD_GPU_SURFACE) {
++            if (args->structureInputSize == sizeof(redwood_drm_surface)) {
++                redwood_drm_surface *req = (redwood_drm_surface *)args->structureInput;
++                redwood_drm_surface *res = (redwood_drm_surface *)args->structureOutput;
++                
++                if (req->surface == REDWOOD_GPU_DESCRIBE) {
++                    res->handle = 0;
++                    res->size = 0;
++                } else {
++                    res->handle = req->surface;
++                    res->size = 4096;
++                }
++                args->structureOutputSize = sizeof(redwood_drm_surface);
++                return kIOReturnSuccess;
++            }
++        }
++        return kIOReturnUnsupported;
++    }
++};
++OSDefineMetaClassAndStructors(TopazAdrenoUserClient, IOUserClient);
++
++class TopazAdreno : public IOService {
++    OSDeclareDefaultStructors(TopazAdreno);
++public:
++    bool start(IOService *provider) override {
++        if (!IOService::start(provider)) return false;
++        
++        setName("RedwoodGPU");
++        setProperty("RedwoodWaitsForGPU", kOSBooleanFalse);
++        
++        registerService();
++        IOLog("TopazAdreno: RedwoodGPU service published (Adreno 512 stub)\n");
++        return true;
++    }
++    
++    IOUserClient *createUserClient(task_t task, void *securityID, UInt32 type, OSDictionary *properties) override {
++        TopazAdrenoUserClient *client = OSTypeAlloc(TopazAdrenoUserClient);
++        if (client && !client->init(properties)) {
++            client->release();
++            return NULL;
++        }
++        if (client && !client->attach(this)) {
++            client->release();
++            return NULL;
++        }
++        if (client && !client->start(task)) {
++            client->detach(this);
++            client->release();
++            return NULL;
++        }
++        return client;
++    }
++};
++OSDefineMetaClassAndStructors(TopazAdreno, IOService);
+diff --git a/iokit/conf/files b/iokit/conf/files
+new file mode 100644
+index 0000000..e07cdd9
+--- /dev/null
++++ b/iokit/conf/files
+@@ -0,0 +1,6 @@
++# ARM-specific IOKit files
++iokit/Kernel/arm/AppleARMSMP.cpp                optional arm
++iokit/Kernel/arm/SweetFramebuffer.cpp           optional arm
++
++# Generic IOKit files
++iokit/Kernel/arm/TopazAdreno.cpp                optional arm
