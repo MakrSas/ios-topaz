@@ -1,0 +1,111 @@
+diff --git a/bsd/dev/sweet_ddv_keys.c b/bsd/dev/sweet_ddv_keys.c
+index d53a084..3b12eba 100644
+--- a/bsd/dev/sweet_ddv_keys.c
++++ b/bsd/dev/sweet_ddv_keys.c
+@@ -13,6 +13,7 @@
+  *   ddvkeys_assist=<N>     TLMM GPIO mapped to Home/Menu (default 75; 0=log only)
+  *   ddvkeys_scan=0|1|2     PMIC-only scan (1=input pins, 2=all readable PMIC GPIOs)
+  *   ddvkeys_dump_delay=N   seconds before delayed status/scan dump (default 15)
++ *   ddvkeys_pullup=1       set bias-pull-up (cfg=0x3) on TLMM gpio75 (default 0)
+  */
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -65,6 +66,7 @@ static bool ddv_keys_started, ddv_spmi_ok;
+ static int ddv_assist_gpio = 75;
+ static int ddv_scan_mode;
+ static int ddv_dump_delay = 15;
++static int ddv_pullup;
+ static int ddv_keys_sleep_chan;
+ 
+ static struct ddv_pmic_pin ddv_pmic_scan[DDV_SCAN_PMIC_MAX];
+@@ -78,6 +80,14 @@ ddv_rd(vm_offset_t base, uint32_t off)
+ 	return v;
+ }
+ 
++static void
++ddv_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
+ static uint32_t
+ ddv_gpio_pa(int gpio)
+ {
+@@ -104,9 +114,9 @@ ddv_dump_status(const char *tag)
+ 	bool mok = ddv_spmi_ok && (sweet_spmi_read(2u, DDV_GPIO_MODE, &gmode) == 0);
+ 	bool eok = ddv_spmi_ok && (sweet_spmi_read(2u, DDV_GPIO_EN, &gen) == 0);
+ 
+-	printf("DDV KEYS: %s spmi_ok=%d pon=%#x/%d c610=%#x/%d sub=%#x/%d mode=%#x/%d en=%#x/%d assist=gpio%d scan=%d\n",
++	printf("DDV KEYS: %s spmi_ok=%d pon=%#x/%d c610=%#x/%d sub=%#x/%d mode=%#x/%d en=%#x/%d assist=gpio%d scan=%d pullup=%d\n",
+ 	    tag, ddv_spmi_ok ? 1 : 0, pon, pok, volup, vok, sub, sok, gmode, mok, gen, eok,
+-	    ddv_assist_gpio, ddv_scan_mode);
++	    ddv_assist_gpio, ddv_scan_mode, ddv_pullup);
+ 	printf("DDV KEYS: %s g75 cfg=%#x io=%#x | g113 cfg=%#x io=%#x\n",
+ 	    tag,
+ 	    ddv_g75 ? ddv_rd(ddv_g75, 0u) : 0u, ddv_g75 ? ddv_rd(ddv_g75, 4u) : 0u,
+@@ -193,6 +203,8 @@ ddv_keys_thread(void *arg, wait_result_t result)
+ {
+ 	int state[4] = {0, 0, 0, 0};
+ 	int g_raw[2] = {-1, -1};
++	int g_pend[2] = {-1, -1};
++	unsigned g_cnt[2] = {0, 0};
+ 	int extra_raw = -1;
+ 	bool have_pon = false, have_volup = false, dumped = false;
+ 	unsigned errors = 0, ticks = 0;
+@@ -207,6 +219,24 @@ ddv_keys_thread(void *arg, wait_result_t result)
+ 		if (!dumped && ticks >= dump_ticks) {
+ 			dumped = true;
+ 			ddv_dump_status("post");
++			if (ddv_pullup && ddv_g75) {
++				uint32_t bcfg = ddv_rd(ddv_g75, 0u);
++				uint32_t bio = ddv_rd(ddv_g75, 4u);
++				uint32_t ncfg = (bcfg & ~0x3ffu) | 0x3u;
++				ddv_wr(ddv_g75, 0u, ncfg);
++				delay(100);
++				uint32_t acfg = ddv_rd(ddv_g75, 0u);
++				uint32_t aio = ddv_rd(ddv_g75, 4u);
++				int down = !(aio & 1u);
++				g_raw[0] = down;
++				g_pend[0] = down;
++				g_cnt[0] = 0;
++				if (ddv_assist_gpio == 75) {
++					state[3] = down;
++				}
++				printf("DDV KEYS: g75 pullup before cfg=%#x io=%#x -> after cfg=%#x io=%#x (down=%d)\n",
++				    bcfg, bio, acfg, aio, down);
++			}
+ 			if (ddv_assist_gpio > 0 &&
+ 			    ddv_assist_gpio != 75 && ddv_assist_gpio != 113) {
+ 				uint32_t pa = ddv_gpio_pa(ddv_assist_gpio);
+@@ -284,11 +314,20 @@ ddv_keys_thread(void *arg, wait_result_t result)
+ 			int down = !(io & 1u);
+ 			if (g_raw[i] < 0) {
+ 				g_raw[i] = down;
++				g_pend[i] = down;
++				g_cnt[i] = 0;
+ 				if (ddv_assist_gpio == gnums[i]) {
+ 					state[3] = down;
+ 				}
+-			} else if (down != g_raw[i]) {
++			} else if (down == g_raw[i]) {
++				g_pend[i] = down;
++				g_cnt[i] = 0;
++			} else if (down != g_pend[i]) {
++				g_pend[i] = down;
++				g_cnt[i] = 1;
++			} else if (++g_cnt[i] >= 2u) {
+ 				g_raw[i] = down;
++				g_cnt[i] = 0;
+ 				printf("DDV KEYS: tlmm gpio%d down=%d io=%#x\n",
+ 				    gnums[i], down, io);
+ 				if (ddv_assist_gpio == gnums[i] && down != state[3]) {
+@@ -340,6 +379,7 @@ ddv_keys_init(void)
+ 	(void)PE_parse_boot_argn("ddvkeys_assist", &ddv_assist_gpio, sizeof(ddv_assist_gpio));
+ 	(void)PE_parse_boot_argn("ddvkeys_scan", &ddv_scan_mode, sizeof(ddv_scan_mode));
+ 	(void)PE_parse_boot_argn("ddvkeys_dump_delay", &ddv_dump_delay, sizeof(ddv_dump_delay));
++	(void)PE_parse_boot_argn("ddvkeys_pullup", &ddv_pullup, sizeof(ddv_pullup));
+ 
+ 	ddv_g75 = ml_io_map(DDV_TLMM_G75_PA, 0x1000u);
+ 	ddv_g113 = ml_io_map(DDV_TLMM_G113_PA, 0x1000u);
